@@ -74,7 +74,7 @@ pub fn gu_to_xx(gu: &[u8], template: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Convert a 3DS MHXX save to a Switch MHGU save. `template` is an MHGU save whose
-/// shared header and non-character data are kept; `source`'s 8 header bytes are spliced
+/// shared header and non-character data are kept; `source`'s 4-byte identity is spliced
 /// into it exactly as the format expects.
 pub fn xx_to_gu(xx: &[u8], template: &[u8]) -> Result<Vec<u8>> {
     validate_xx(xx)?;
@@ -82,9 +82,9 @@ pub fn xx_to_gu(xx: &[u8], template: &[u8]) -> Result<Vec<u8>> {
 
     let mut out = Vec::with_capacity(GU_SIZE);
     copy(&mut out, template, 0, 40, "MHGU 模板头")?;
-    copy(&mut out, xx, 4, 8, "MHXX 标识")?;
-    // The source's 4..12 lands at 40..48, so the template's header copy starts at 44.
-    copy(&mut out, template, 44, GU_HEADER - 48, "MHGU 模板头")?;
+    copy(&mut out, xx, 4, 4, "MHXX 标识")?;
+    // The source's 4-byte identity lands at 40..44; the template's own body header follows.
+    copy(&mut out, template, 44, GU_HEADER - 44, "MHGU 模板头")?;
 
     for index in 0..3 {
         let slot_len = GU_CHATS[index] - GU_SLOTS[index];
@@ -148,8 +148,8 @@ mod tests {
         let out = xx_to_gu(&source, &template).unwrap();
         assert_eq!(out.len(), GU_SIZE);
         assert_eq!(&out[0..40], &template[0..40]);
-        assert_eq!(&out[40..48], &source[4..12]);
-        assert_eq!(&out[48..GU_HEADER], &template[44..44 + (GU_HEADER - 48)]);
+        assert_eq!(&out[40..44], &source[4..8]);
+        assert_eq!(&out[44..GU_HEADER], &template[44..GU_HEADER]);
     }
 
     #[test]

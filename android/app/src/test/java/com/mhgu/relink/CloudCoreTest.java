@@ -105,9 +105,9 @@ public class CloudCoreTest {
         byte[] converted = SaveConverter.toSwitch(source, template);
 
         assertArrayEquals(Arrays.copyOfRange(template, 0, 40), Arrays.copyOfRange(converted, 0, 40));
-        assertArrayEquals(Arrays.copyOfRange(source, 4, 12), Arrays.copyOfRange(converted, 40, 48));
-        assertArrayEquals(Arrays.copyOfRange(template, 44, GU_HEADER - 4),
-                Arrays.copyOfRange(converted, 48, GU_HEADER));
+        assertArrayEquals(Arrays.copyOfRange(source, 4, 8), Arrays.copyOfRange(converted, 40, 44));
+        assertArrayEquals(Arrays.copyOfRange(template, 44, GU_HEADER),
+                Arrays.copyOfRange(converted, 44, GU_HEADER));
         assertArrayEquals(Arrays.copyOfRange(source, XX_HEADER, 2_372_861),
                 Arrays.copyOfRange(converted, GU_HEADER, 2_792_741));
         assertArrayEquals(Arrays.copyOfRange(source, 2_372_861, 2_372_921),

@@ -84,11 +84,11 @@ public final class SaveConverter {
         requireMhgu(guTemplate);
 
         byte[] out = new byte[SIZE_MHGU];
-        // Header: the template's first 40 bytes, the source's header identity, then the rest of
-        // the template header shifted by four bytes (the source's 4..12 lands at 40..48).
+        // Header: the template's first 40 bytes, the source's 4-byte identity at 40..44, then
+        // the rest of the template header from byte 44 (the GU body's own header).
         System.arraycopy(guTemplate, 0, out, 0, 40);
-        System.arraycopy(xx, 4, out, 40, 8);
-        System.arraycopy(guTemplate, 44, out, 48, GU_HEADER - 48);
+        System.arraycopy(xx, 4, out, 40, 4);
+        System.arraycopy(guTemplate, 44, out, 44, GU_HEADER - 44);
 
         int at = GU_HEADER;
         for (int i = 0; i < 3; i++) {
