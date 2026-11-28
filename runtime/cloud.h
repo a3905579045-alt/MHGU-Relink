@@ -36,6 +36,11 @@ int cloud_upload(const char *user, const char *password, const char *folder, con
 int cloud_download(const char *user, const char *password, const char *folder, const char *remote_name,
                    const char *save_path, const char *template_path, char *why, size_t why_size);
 
+// Convert a 3DS MHXX save to a validated MHGU save. template_path is the current MHGU save;
+// out_path is written atomically. Used by the PC local save importer.
+int save_convert_xx_to_gu(const char *xx_path, const char *template_path, const char *out_path,
+                          char *why, size_t why_size);
+
 // Free a string returned by the library (reserved).
 void cloud_free(char *p);
 

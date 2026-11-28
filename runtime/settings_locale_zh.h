@@ -634,6 +634,7 @@ static inline const char *settings_text_zh(int language, const char *english) {
         {"Copies your save to a folder you choose, to take it to an emulator or another device.",
          "将存档复制到你选择的文件夹，以便转移到模拟器或其他设备。"},
         {"Cloud saves", "云存档"},
+        {"Chooses a local MHGU or 3DS MHXX system file. It is converted with the current MHGU save if needed, backed up and applied at the next start.", "选择本地的 MHGU 或 3DS MHXX `system` 文件；需要时会用当前 MHGU 存档转换，备份后下次启动应用。"},
         {"Uploads go to /MH存档/MHGU. MHXX saves from the 3DS app are listed too and converted when downloaded.", "上传到 /MH存档/MHGU；3DS 应用上传的 MHXX 存档也会列出，下载时自动转换。"},
         {"Could not list the cloud folders.", "无法读取云端目录。"},
         {"Downloaded and converted from MHXX. Restart the game to apply it (Settings > Restart).", "已从 MHXX 下载并转换。重启游戏后应用（设置 → 重启）。"},

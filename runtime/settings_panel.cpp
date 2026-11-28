@@ -3163,6 +3163,8 @@ void save_data_rows(std::vector<Row> &r) {
     action(r, "save.location.reset", tr("Use the default folder"), []() { s.draft.save_location[0] = 0; },
            *c.save_location != 0);
     r.back().help = tr("Keeps the save in the default folder again (%APPDATA%\\Saves on Windows, ~/.local/share/Saves on Linux) after Save and a restart. The save in the other folder is left where it is.");
+    action(r, "save.import", tr("Import save"), []() { ui_request_save_import_pc(); });
+    r.back().help = tr("Chooses a local MHGU or 3DS MHXX system file. It is converted with the current MHGU save if needed, backed up and applied at the next start.");
     action(r, "cloud", tr("Cloud saves"), []() { cloud_prepare(); push(View::Cloud, "cloud.back"); });
     r.back().help = tr("Backs up your save to JianguoYun (WebDAV) and downloads backups from it. The save is checked before it is written; a restart applies it.");
 #else

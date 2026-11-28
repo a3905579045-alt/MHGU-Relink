@@ -1087,6 +1087,7 @@ static void template_previews() {
     SDL_Quit();
 }
 extern "C" void cloud_prepare(void) {}
+extern "C" void ui_request_save_import_pc(void) {}  // (the settings test does not pick files)
 extern "C" void cloud_draw_contents(void) {}  // (the settings test does not draw the network page)
 
 int main(int argc, char **argv) {

@@ -22,6 +22,7 @@
 #include "kernel.h"
 #include "rt.h"
 #include "save_layout.h"
+#include "save_import.h"
 #ifdef MHGU_DUAL_SCREEN
 #include "nvn/vulkan/second_display.h"
 #endif
@@ -40,6 +41,7 @@ void ui_request_action(bool restart) { SDL_SetAtomicInt(&requested_action, resta
 void ui_request_exit_menu(void) { SDL_SetAtomicInt(&requested_action, 14); }
 #ifndef __ANDROID__
 void ui_request_import(int what) { SDL_SetAtomicInt(&requested_action, 2 + what); }
+void ui_request_save_import_pc(void) { SDL_SetAtomicInt(&requested_action, 18); }
 bool ui_request_touch_icon(void) { return false; }
 int ui_take_touch_icon(char hash[65]) { if (hash) hash[0] = 0; return 0; }
 #endif
@@ -548,6 +550,7 @@ void ui_init(void) {
 #endif
     save_layout_init(g_save_dir, custom_save);
     save_layout_apply_cloud();
+    save_import_apply();
     // Initial background input policy. SDL documents this hint as changeable at runtime.
     // Subsequent saved changes are consumed by the host thread in ui_run().
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, g_config.background_input ? "1" : "0");
@@ -693,6 +696,7 @@ int ui_run(void) {
         if (fps_now != screen_for) screen_for = fps_now, frame_cap_to_activity(fps_now);
 #endif
 #ifndef __ANDROID__
+        if (action == 18) save_import_choose();
         if (action == 6)  // (request 4: the save's folder. SDL wants its dialogs started on this thread)
             SDL_ShowOpenFolderDialog(folder_picked, (void *)(intptr_t)4, window,
                                      g_config.save_location[0] ? g_config.save_location : NULL, false);

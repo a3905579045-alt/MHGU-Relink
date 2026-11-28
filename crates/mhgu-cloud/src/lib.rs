@@ -285,6 +285,28 @@ pub unsafe extern "C" fn cloud_download(
     if result.is_ok() { 0 } else { -1 }
 }
 
+/// Convert a 3DS MHXX save with the current MHGU save as template. Used by the PC importer.
+#[no_mangle]
+pub unsafe extern "C" fn save_convert_xx_to_gu(
+    xx_path: *const c_char,
+    template_path: *const c_char,
+    out_path: *const c_char,
+    why: *mut c_char,
+    why_size: usize,
+) -> c_int {
+    write_why(why, why_size, "");
+    let result = ffi_call(why, why_size, || {
+        let xx_path = read_arg(xx_path, "MHXX 存档路径")?;
+        let template_path = read_arg(template_path, "MHGU 模板路径")?;
+        let out_path = read_arg(out_path, "输出路径")?;
+        let xx = save::read_xx(std::path::Path::new(&xx_path))?;
+        let gu = save::read_gu(std::path::Path::new(&template_path))?;
+        let converted = convert::xx_to_gu(&xx, &gu)?;
+        save::write_atomic_gu(std::path::Path::new(&out_path), &converted)
+    });
+    if result.is_ok() { 0 } else { -1 }
+}
+
 /// Reserved by the header. This crate never returns an allocated string, so there is
 /// nothing to release; the call is deliberately a no-op.
 #[no_mangle]

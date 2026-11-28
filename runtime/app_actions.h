@@ -30,6 +30,7 @@ bool ui_action_failed(void);          // Take and clear a failed restart notific
 // folder, 7 the game files' folder. (Android keeps its own ui_request_import in the block above: 0 cheats,
 // 1 a mod, 2 DLC.)
 void ui_request_import(int what);
+void ui_request_save_import_pc(void);  // PC: choose a local system file to import
 // The folder chosen by request 4, once (0: none). The system's folder picker (SDL_ShowOpenFolderDialog).
 int ui_take_picked_folder(char *out, size_t size);
 #endif
