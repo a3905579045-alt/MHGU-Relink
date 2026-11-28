@@ -333,8 +333,9 @@ public final class WebDavClient {
             List<String> segments = resolved.pathSegments();
             if (segments.isEmpty()) continue;
             String name = segments.get(segments.size() - 1);
-            if (name.isEmpty() || name.equals(".") || name.equals("..")) continue;
-            if (name.indexOf('/') >= 0 || name.indexOf('\\') >= 0 || name.indexOf('\0') >= 0) continue;
+            if (name.isEmpty() || name.equals(".") || name.equals("..") || name.length() > 256) continue;
+            if (name.indexOf('/') >= 0 || name.indexOf('\\') >= 0 || name.indexOf('\0') >= 0
+                    || name.indexOf(':') >= 0) continue;
 
             String modified = text(response, "getlastmodified");
             long modifiedAt = parseDate(modified);

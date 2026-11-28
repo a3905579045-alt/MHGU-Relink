@@ -306,6 +306,9 @@ pub fn extract_system(archive: &[u8], expected: usize) -> Result<Vec<u8>> {
         }
         position = next;
     }
+    if position != central_end {
+        return Err(Error::new("ZIP 中央目录有多余数据。"));
+    }
 
     let candidate = candidate.ok_or_else(|| Error::new("ZIP 中没有 system 存档。"))?;
     if candidate.uncompressed as usize != expected {

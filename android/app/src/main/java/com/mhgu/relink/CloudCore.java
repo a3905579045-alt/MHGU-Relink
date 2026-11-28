@@ -157,7 +157,8 @@ final class CloudCore {
 
         byte[] save;
         try {
-            save = Files.readAllBytes(pending.toPath());
+            save = readIfExists(pending);
+            if (save == null) throw new IOException("暂存文件不见了（missing）。");
             SaveConverter.requireMhgu(save);
         } catch (IOException e) {
             fail(home, "暂存的存档无效（invalid），未恢复：" + e.getMessage());
@@ -267,7 +268,10 @@ final class CloudCore {
             if (!template.isFile()) {
                 throw new IOException("尚未选择 MHXX 模板（一个 3DS 的 system 文件），无法转换上传。");
             }
-            byte[] xxTemplate = Files.readAllBytes(template.toPath());
+            byte[] xxTemplate = readIfExists(template);
+            if (xxTemplate == null) {
+                throw new IOException("尚未选择 MHXX 模板（一个 3DS 的 system 文件），无法转换上传。");
+            }
             SaveConverter.requireMhxx(xxTemplate);
             save = SaveConverter.to3ds(save, xxTemplate);
             SaveConverter.requireMhxx(save);
@@ -311,7 +315,8 @@ final class CloudCore {
     private static byte[] readSave(File slot) throws IOException {
         File file = new File(slot, SYSTEM);
         if (!file.isFile()) throw new IOException("找不到当前存档（" + file + "），请先在游戏中保存。");
-        byte[] data = Files.readAllBytes(file.toPath());
+        byte[] data = readIfExists(file);
+        if (data == null) throw new IOException("找不到当前存档（" + file + "），请先在游戏中保存。");
         SaveConverter.requireMhgu(data);
         return data;
     }

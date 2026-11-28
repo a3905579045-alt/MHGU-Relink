@@ -233,9 +233,13 @@ pub unsafe extern "C" fn cloud_upload(
         let password = read_arg(password, "应用密码")?;
         let folder = read_arg(folder, "云存档文件夹")?;
         let save_path = read_arg(save_path, "存档路径")?;
-        let template_path = read_opt_arg(template_path, "模板路径")?;
         let name = read_arg(name, "云存档文件名")?;
-        let template = template_path.as_deref().filter(|path| !path.is_empty());
+        let template_owned = if folder == FOLDER_XX {
+            read_opt_arg(template_path, "模板路径")?
+        } else {
+            None
+        };
+        let template = template_owned.as_deref().filter(|path| !path.is_empty());
         dav::Cloud::new(&user, &password)?.upload(
             &folder,
             std::path::Path::new(&save_path),
@@ -265,8 +269,12 @@ pub unsafe extern "C" fn cloud_download(
         let folder = read_arg(folder, "云存档文件夹")?;
         let remote_name = read_arg(remote_name, "云存档文件名")?;
         let save_path = read_arg(save_path, "存档路径")?;
-        let template_path = read_opt_arg(template_path, "模板路径")?;
-        let template = template_path.as_deref().filter(|path| !path.is_empty());
+        let template_owned = if folder == FOLDER_XX {
+            read_opt_arg(template_path, "模板路径")?
+        } else {
+            None
+        };
+        let template = template_owned.as_deref().filter(|path| !path.is_empty());
         dav::Cloud::new(&user, &password)?.download(
             &folder,
             &remote_name,

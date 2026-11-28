@@ -250,6 +250,9 @@ pub fn parse_propfind(body: &[u8], folder: &str, max: usize) -> Result<Vec<Remot
     loop {
         match reader.read_event_into(&mut buffer) {
             Ok(Event::Start(event)) => {
+                if depth == 0 && root_seen {
+                    return Err(Error::new("云端响应不是 WebDAV 多状态响应。"));
+                }
                 depth += 1;
                 if depth > 64 {
                     return Err(Error::new("云端响应嵌套过深。"));
@@ -278,6 +281,9 @@ pub fn parse_propfind(body: &[u8], folder: &str, max: usize) -> Result<Vec<Remot
             }
             Ok(Event::Empty(event)) => {
                 let name = event.local_name();
+                if depth == 0 && root_seen {
+                    return Err(Error::new("云端响应不是 WebDAV 多状态响应。"));
+                }
                 if !root_seen {
                     if name.as_ref() != b"multistatus" {
                         return Err(Error::new("云端响应不是 WebDAV 多状态响应。"));
