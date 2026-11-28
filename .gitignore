@@ -74,7 +74,3 @@ packaging/*/*.pkg.tar.zst
 # hub server state (identity seed, admin-approved federation peers)
 /mhgu-hub.identity
 /mhgu-hub.federation
-# Encyclopedia Forge plugin build output
-/plugins/encyclopedia/build/
-/plugins/encyclopedia/*.elf
-/plugins/encyclopedia/*.nro

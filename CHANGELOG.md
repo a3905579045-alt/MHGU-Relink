@@ -2,7 +2,6 @@
 
 ## 未发布
 
-- **独立百科 Forge 插件**：新增 `plugins/encyclopedia/`，把百科数据、图标和窗口 UI 编译成独立 `encyclopedia.nro`，不 Hook 游戏、不读取 Relink 设置；F8 打开/关闭，支持中英文、搜索和图标显示。数据按 256 条目分组压缩，导出的 NRO 约 6.0 MiB，已在本仓库的 Forge 2.0 主机加载验证；安装为 `mods/MHGU Encyclopedia/romfs/nativeNX/plugins/encyclopedia.nro`，不写入游戏本体 `romfs`。插件源码 MIT；百科数据与游戏图标不随源码 MIT 授权，分发前需确认素材许可。
 - **鼠标/触屏输入修复**：新增 `[Mouse] MouseInput`（设置 → 控制 → 键盘与鼠标，默认开启）。关闭后游戏完全不接收鼠标（不转镜头、不点击、不显示菜单指针），适合触摸屏把点按当作真实鼠标的设备（如 gamescope 下的 Steam Deck）。触摸屏点按（`SDL_TOUCH_MOUSEID`）不再持续按住按键，但仍可点击菜单、捕获鼠标并拖动镜头；菜单、聊天框或文本输入截获事件时，鼠标释放也会正常松开按键。控制命令新增 `touchbtn` / `btnstat`。
 - **安卓辅助功能焦点**：游戏画面与下屏 Presentation 不再进入辅助功能焦点，避免无障碍服务在整屏绘制绿色焦点框。
 - **安卓音频与摇杆延迟**：AAudio 周期从 20 ms 降到 10 ms（480 帧，`SDL_AUDIO_DEVICE_SAMPLE_FRAMES` 可覆盖），音频路径缓冲随之缩短；Android 11+ 请求无缓冲摇杆分发，减少摇杆/扳机/十字键的一帧批处理延迟。
