@@ -354,10 +354,12 @@ $(O)/rt/overlay.o: runtime/overlay.cpp runtime/overlay.h runtime/forge.h runtime
 	$(CXX) $(IMGUIFLAGS) $(if $(filter 1,$(NULL_GPU)),-DMHGU_NULL_BACKEND) -Wall -Iruntime -c $< -o $@
 
 $(O)/rt/touch.o: runtime/touch.cpp runtime/touch.h runtime/config.h runtime/hud_names.h runtime/hle/hudbar.h runtime/hle/itembar.h runtime/hle/input.h runtime/hle/mousecam.h updater/updater.h
+$(O)/rt/touch.o: $(LIB_STAMPS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(IMGUIFLAGS) -Wall -Iruntime -c $< -o $@
 
 $(O)/rt/perfstats.o: runtime/perfstats.cpp runtime/perfstats.h runtime/config.h runtime/rt.h
+$(O)/rt/perfstats.o: $(LIB_STAMPS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(IMGUIFLAGS) -Wall -Iruntime -c $< -o $@
 
