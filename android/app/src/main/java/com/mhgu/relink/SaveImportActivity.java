@@ -26,10 +26,13 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.file.Files;
 import java.text.SimpleDateFormat;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.Locale;
+
+import io.github.mhsave.SaveConverter;
 
 /**
  * Ajustes -> Importar partida: trae el archivo system de un emulador o de otro dispositivo.
@@ -44,7 +47,7 @@ public class SaveImportActivity extends Activity {
     private static final int GOLD = Color.rgb(226, 182, 92), BRONZE = Color.rgb(62, 38, 22), EDGE = Color.rgb(196, 150, 70);
     private static final int ALERT = Color.rgb(255, 150, 120);
     // (the save's size is fixed; the same mark at +0x14 in saves from the game on a console, yuzu and this port)
-    private static final int SIZE = 5159100, MARK_AT = 0x14;
+    private static final int SIZE = 5159100, SIZE_XX = 4726152, MARK_AT = 0x14;
     private static final byte[] MARK = {0x74, (byte) 0xee, (byte) 0xb2, 0x36};
 
     private boolean es, zh, ready, committed;
@@ -80,9 +83,22 @@ public class SaveImportActivity extends Activity {
                 for (File f : now) if (f.exists()) copy(f, new File(keep, f.getName()));
                 Log.i(TAG, "save import: the old save is in " + keep);
             }
+            byte[] incoming = Files.readAllBytes(pending.toPath());
+            byte[] converted;
+            if (incoming.length == SIZE_XX) {
+                File live = new File(saves, "system");
+                if (!live.isFile()) throw new IOException("MHXX import needs a current MHGU save as template");
+                byte[] template = Files.readAllBytes(live.toPath());
+                SaveConverter.requireMhgu(template);
+                converted = SaveConverter.toSwitch(incoming, template);
+                Log.i(TAG, "save import: converted MHXX to MHGU");
+            } else {
+                SaveConverter.requireMhgu(incoming);
+                converted = incoming;
+            }
             File tmp = new File(saves, "system.import");
             for (File to : now) {
-                copy(pending, tmp);
+                Files.write(tmp.toPath(), converted);
                 if (!tmp.renameTo(to) && !(to.delete() && tmp.renameTo(to))) throw new IOException("can't replace " + to);
             }
             if (!pending.delete()) Log.w(TAG, "save import: pending file stays");
@@ -168,15 +184,15 @@ public class SaveImportActivity extends Activity {
         LinearLayout columns = new LinearLayout(this);
         columns.setOrientation(LinearLayout.HORIZONTAL);
         columns.addView(column(zh ? "应该选择哪个文件" : es ? "QUÉ ARCHIVO ELEGIR" : "WHICH FILE TO CHOOSE", zh
-                ? "选择名为 system 的文件，大小约 5 MB。\n"
+                ? "选择名为 system 的文件：MHGU 约 5 MB，3DS MHXX 约 4.7 MB。\n"
                   + "• Ryujinx：右键点击游戏，选择“打开用户存档目录”（Open User Save Directory）。\n"
                   + "• yuzu：右键点击游戏，选择“打开存档位置”（Open Save Data Location）。\n"
                   + "将此文件复制到本设备，例如“下载”文件夹。"
-                : es ? "Es el archivo system, de unos 5 MB.\n"
+                : es ? "Es el archivo system: MHGU de unos 5 MB o 3DS MHXX de unos 4,7 MB.\n"
                   + "• Ryujinx: clic derecho en el juego, Open User Save Directory.\n"
                   + "• yuzu: clic derecho en el juego, Open Save Data Location.\n"
                   + "Cópialo aquí, por ejemplo a Descargas."
-                : "It is the file named system, about 5 MB.\n"
+                : "It is the file named system: about 5 MB for MHGU or 4.7 MB for 3DS MHXX.\n"
                   + "• Ryujinx: right-click the game, Open User Save Directory.\n"
                   + "• yuzu: right-click the game, Open Save Data Location.\n"
                   + "Copy it here, for example to Downloads.", true),
@@ -271,9 +287,9 @@ public class SaveImportActivity extends Activity {
                     return;
                 }
                 ready = true;
-                say(zh ? "存档检查通过。继续操作将替换本设备上的存档。"
-                       : es ? "Partida correcta. Al continuar reemplaza la de este dispositivo."
-                       : "The save is good. Going on replaces the one on this device.", false);
+                say(zh ? "存档检查通过（MHXX 会在导入时转换）。继续操作将替换本设备上的存档。"
+                       : es ? "Partida correcta (MHXX se convierte al importar). Al continuar reemplaza la de este dispositivo."
+                       : "The save is good (MHXX is converted during import). Going on replaces the one on this device.", false);
                 main.setText(zh ? "导入并重启" : es ? "Importar y reiniciar" : "Import and restart");
                 main.requestFocus();
             });
@@ -292,7 +308,7 @@ public class SaveImportActivity extends Activity {
             while ((n = in.read(buf)) > 0) {
                 if (total < head.length) System.arraycopy(buf, 0, head, (int) total, Math.min(n, head.length - (int) total));
                 total += n;
-                if (total > SIZE) break;  // (too big already)
+                if (total > Math.max(SIZE, SIZE_XX)) break;  // (too big already)
                 out.write(buf, 0, n);
             }
         } catch (IOException | SecurityException e) {
@@ -301,10 +317,12 @@ public class SaveImportActivity extends Activity {
                       : es ? "No se pudo leer ese archivo. Cópialo a la memoria del dispositivo y vuelve a intentarlo."
                       : "That file could not be read. Copy it to the device's storage and try again.";
         }
-        if (total != SIZE || !Arrays.equals(Arrays.copyOfRange(head, MARK_AT, MARK_AT + MARK.length), MARK))
-            return zh ? "该文件不是本游戏的存档。请选择名为 system 的文件。"
-                      : es ? "Ese archivo no es una partida de este juego. Elige el archivo llamado system."
-                      : "That file is not a save of this game. Choose the file named system.";
+        boolean gu = total == SIZE && Arrays.equals(Arrays.copyOfRange(head, MARK_AT, MARK_AT + MARK.length), MARK);
+        boolean xx = total == SIZE_XX;
+        if (!gu && !xx)
+            return zh ? "该文件不是 MHGU 或 MHXX 存档。请选择名为 system 的文件。"
+                      : es ? "Ese archivo no es una partida de MHGU ni MHXX. Elige el archivo llamado system."
+                      : "That file is not an MHGU or MHXX save. Choose the file named system.";
         return null;
     }
 
