@@ -12,7 +12,6 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <io.h>
-#define fsync _commit
 #define fileno _fileno
 #endif
 
