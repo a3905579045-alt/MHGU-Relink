@@ -6,10 +6,8 @@
 extern "C" {
 #endif
 
-void cloud_show(void);
-void cloud_hide(void);
-bool cloud_visible(void);
-void cloud_draw(float width, float height);
+void cloud_prepare(void);  // load cloud.ini for the Settings page
+void cloud_draw_contents(void);  // inside the Settings menu's Cloud page (no window of its own)
 
 #ifdef __cplusplus
 }

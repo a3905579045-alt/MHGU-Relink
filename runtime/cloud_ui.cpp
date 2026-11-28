@@ -26,7 +26,6 @@
 #include "save_layout.h"
 #include "settings_locale.h"
 
-static std::atomic<bool> g_open{false};
 static std::atomic<bool> g_busy{false};
 static std::mutex g_lock;
 static std::string g_status;
@@ -149,23 +148,10 @@ static void start_download(const std::string &name) {
     }).detach();
 }
 
-void cloud_show(void) {
-    load_ini();
-    g_open = true;
-}
+void cloud_prepare(void) { load_ini(); }
 
-void cloud_hide(void) { g_open = false; }
-bool cloud_visible(void) { return g_open; }
-
-void cloud_draw(float width, float height) {
-    if (!g_open) return;
-    const float w = width * .78f, h = height * .82f;
-    ImGui::SetNextWindowPos(ImVec2((width - w) * .5f, (height - h) * .5f), ImGuiCond_Always);
-    ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_Always);
-    bool open = true;
-    ImGui::Begin("Cloud saves", &open, ImGuiWindowFlags_NoCollapse);
-    if (!open) g_open = false;
-
+// The widgets, without a window of their own: the Settings menu's Cloud page draws them in its list child.
+void cloud_draw_contents(void) {
     ImGui::TextWrapped("%s", settings_text(config_language(),
         "JianguoYun WebDAV. Use an application password, not your account password. The save is checked before it is "
         "written; a downloaded restore is applied at the next start."));
@@ -190,16 +176,17 @@ void cloud_draw(float width, float height) {
         items = g_items;
         status = g_status;
     }
+    float width = ImGui::GetContentRegionAvail().x;
     if (items.empty()) {
         ImGui::TextUnformatted(status.empty() ? "No cloud saves loaded. Press Refresh list." : status.c_str());
     } else {
         ImGui::TextUnformatted("Cloud saves (newest first)");
         if (ImGui::BeginTable("cloud-items", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY,
-                              ImVec2(0, h * .38f))) {
+                              ImVec2(0, std::max(120.f, ImGui::GetContentRegionAvail().y * .55f)))) {
             ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
-            ImGui::TableSetupColumn("Date", ImGuiTableColumnFlags_WidthFixed, w * .22f);
-            ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, w * .09f);
-            ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, w * .16f);
+            ImGui::TableSetupColumn("Date", ImGuiTableColumnFlags_WidthFixed, width * .22f);
+            ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, width * .09f);
+            ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, width * .16f);
             ImGui::TableHeadersRow();
             for (int i = 0; i < (int)items.size(); i++) {
                 ImGui::TableNextRow();
@@ -217,7 +204,6 @@ void cloud_draw(float width, float height) {
         }
     }
     if (!status.empty() && !items.empty()) ImGui::TextWrapped("%s", status.c_str());
-    ImGui::Separator();
-    if (ImGui::Button("Close")) g_open = false;
-    ImGui::End();
 }
+
+

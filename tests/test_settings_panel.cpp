@@ -1086,7 +1086,8 @@ static void template_previews() {
     SDL_DestroySurface(surface);
     SDL_Quit();
 }
-extern "C" void cloud_show(void) {}  // (the settings test does not open the network panel)
+extern "C" void cloud_prepare(void) {}
+extern "C" void cloud_draw_contents(void) {}  // (the settings test does not draw the network page)
 
 int main(int argc, char **argv) {
     const bool touch_presets_only = argc > 1 && (!strcmp(argv[1], "--touch-templates") || !strcmp(argv[1], "--touch-presets"));

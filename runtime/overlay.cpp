@@ -48,9 +48,6 @@ static void ImGui_ImplVulkan_UpdateTexture(ImTextureData *) {}
 #include "hle/chat.h"
 #include "hle/wheelmenu.h"
 #include "encyclopedia.h"
-#ifndef __ANDROID__
-#include "cloud_ui.h"
-#endif
 #include "settings_locale.h"
 #include "settings_panel.h"
 #include "voice.h"
@@ -183,11 +180,7 @@ static ImGuiKey key_of(SDL_Scancode sc, SDL_Keycode kc) {
 static void set_open(bool open) {
     g_forge_open = open;
     if (!open) g_forge_over = false;  // (the settings under it, if any, come back)
-    g_open = open || g_settings_open || encyclopedia_visible()
-#ifndef __ANDROID__
-             || cloud_visible()
-#endif
-    ;
+    g_open = open || g_settings_open || encyclopedia_visible();
     SDL_Window *w = ui_window();
     if (g_open) SDL_ShowCursor();  // (full screen hides it: runtime/ui.c)
     else if (w && (SDL_GetWindowFlags(w) & SDL_WINDOW_FULLSCREEN)) SDL_HideCursor();
@@ -1126,11 +1119,7 @@ void overlay_frame(void *cpu) {
         forge_imgui_init(cpu);
     }
     if (!g_settings_open) { bool closed = false; settings_panel(&closed); }
-    if (g_open && !g_settings_open && !g_forge_open && !encyclopedia_visible()
-#ifndef __ANDROID__
-        && !cloud_visible()
-#endif
-    ) set_open(false);
+    if (g_open && !g_settings_open && !g_forge_open && !encyclopedia_visible()) set_open(false);
     bool open = g_open, free_render = g_plugins_init && forge_plugins_have(FORGE_IMGUI_FREE_RENDER);
     uint64_t now = SDL_GetTicksNS();
     bool notice = notice_due(now);
@@ -1248,9 +1237,6 @@ void overlay_frame(void *cpu) {
         if (!keep) set_open(false);
     }
     encyclopedia_draw((float)w, (float)h);
-#ifndef __ANDROID__
-    cloud_draw((float)w, (float)h);
-#endif
     if (free_render) forge_free_render(cpu, w, h);
     if (paused) draw_paused();
     if (notice) draw_notice(now, scale);

@@ -46,7 +46,7 @@ extern "C" {
 
 namespace {
 enum class View { Main, Keyboard, CloseChanges, Exit, Restart, Reset, Move, Conflicts, KeyCapture, Keybinds, Actions, TouchButtons, TouchTemplates, TemplateDetail, TemplateChanges, TemplateOverwrite, ComboEdit, TouchIcons, TouchIconEdit,
-                  PadList, PadMap, Changelog, Wheel };
+                  PadList, PadMap, Changelog, Wheel, Cloud };
 enum class Command { None, Save };
 struct Row {
     std::string id, title, value;
@@ -3163,7 +3163,7 @@ void save_data_rows(std::vector<Row> &r) {
     action(r, "save.location.reset", tr("Use the default folder"), []() { s.draft.save_location[0] = 0; },
            *c.save_location != 0);
     r.back().help = tr("Keeps the save in the default folder again (%APPDATA%\\Saves on Windows, ~/.local/share/Saves on Linux) after Save and a restart. The save in the other folder is left where it is.");
-    action(r, "cloud", tr("Cloud saves"), []() { cloud_show(); });
+    action(r, "cloud", tr("Cloud saves"), []() { cloud_prepare(); push(View::Cloud, "cloud.back"); });
     r.back().help = tr("Backs up your save to JianguoYun (WebDAV) and downloads backups from it. The save is checked before it is written; a restart applies it.");
 #else
     action(r, "save.import", tr("Import save"), []() { ui_request_save_import(); });
@@ -3739,6 +3739,7 @@ std::vector<Row> rows_for_view(bool *open) {
     if (s.view == View::Main)
         return main_rows();
     std::vector<Row> r;
+    if (s.view == View::Cloud) return r;  // (drawn as widgets in the list child, not rows)
     if (s.view == View::Wheel) { wheel_rows(r); return r; }
     if (s.view == View::TouchButtons) { touch_button_rows(r); return r; }
     if (s.view == View::TouchTemplates) { touch_template_rows(r); return r; }
@@ -4596,6 +4597,7 @@ void keyboard_keys() {
 }
 // A view's title (not the tabs')
 std::string view_title() {
+    if (s.view == View::Cloud) return tr("Cloud saves");
     return s.view == View::Keyboard ? s.keyboard.title
            : s.view == View::KeyCapture && acts().capture >= 0
                ? fmt(acts().dev == 0 ? "Press a controller button for: %s (Esc or wait: cancel)"
@@ -5045,7 +5047,12 @@ void touch_panel(bool *open, const Config &before) {
         ImGui::SetScrollY(s.scroll);
         s.restore_scroll = false;
     }
-    draw_rows(rows);
+#ifndef __ANDROID__
+    if (s.view == View::Cloud)
+        cloud_draw_contents();
+    else
+#endif
+        draw_rows(rows);
     if (s.view == View::Main && !side_help)
         for (const auto &note : page_notes()) {
             ImGui::PushStyleColor(ImGuiCol_Text, vec(note.second ? look.warn : k.dim));
