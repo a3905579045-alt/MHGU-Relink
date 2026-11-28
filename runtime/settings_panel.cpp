@@ -3282,6 +3282,10 @@ void reset_current() {
 }
 std::vector<Row> main_rows() {
     std::vector<Row> r;
+#ifdef __ANDROID__
+    // The phone has no keyboard Back key, and the header chevron is easy to miss: a normal row at the top.
+    if (s.sub >= 0) action(r, "nav.back", tr("Back"), []() { leave_sub(); });
+#endif
     if (s.tab == NAV_DATA && s.sub < 0) {
         database_rows(r);
     } else if (s.tab == NAV_ABOUT && s.sub < 0) {
