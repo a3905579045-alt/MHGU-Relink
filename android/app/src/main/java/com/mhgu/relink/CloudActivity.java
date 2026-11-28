@@ -43,9 +43,7 @@ import io.github.mhsave.WebDavClient;
  * Ajustes -> Nube: JianguoYun (坚果云) cloud saves.
  *
  * <p>The server is fixed to {@code https://dav.jianguoyun.com/dav/} and the saves live under
- * {@code /MH存档/MHGU} or {@code /MH存档/MHXX}. Credentials are kept in SharedPreferences and are
- * never logged. An MHXX upload converts the current MHGU save with a 3DS template chosen once by
- * the player; an MHXX download converts the 3DS save back with the current MHGU save.</p>
+ * {@code /MH存档/MHGU}. Credentials are kept in SharedPreferences and are never logged.</p>
  *
  * <p>A download is only staged ({@code MHGUCloud/pending}); the live save is never written here.
  * A restart applies it on the next start, exactly like an imported save.</p>
@@ -54,8 +52,6 @@ public class CloudActivity extends Activity {
     private static final String PREFS = "mhgu-cloud";
     private static final String PREF_USER = "user";
     private static final String PREF_PASSWORD = "password";
-    private static final String PREF_FOLDER = "folder";
-    private static final int PICK_TEMPLATE = 71;
 
     private static final int WINE = Color.rgb(38, 18, 14), PANEL = Color.rgb(26, 12, 9), CREAM = Color.rgb(240, 228, 200);
     private static final int GOLD = Color.rgb(226, 182, 92), BRONZE = Color.rgb(62, 38, 22), EDGE = Color.rgb(196, 150, 70);
@@ -74,7 +70,7 @@ public class CloudActivity extends Activity {
 
     private EditText userField, passwordField;
     private CheckBox reveal;
-    private Button folderGu, folderXx, testButton, uploadButton, refreshButton, templateButton, restartButton, backButton;
+    private Button testButton, uploadButton, refreshButton, restartButton, backButton;
     private TextView status, listStatus;
     private LinearLayout listBox;
     private final List<Button> fixedButtons = new ArrayList<>();
@@ -167,11 +163,11 @@ public class CloudActivity extends Activity {
         page.addView(title);
 
         TextView intro = text(t(
-                "JianguoYun WebDAV, fixed server dav.jianguoyun.com. Files live in /MH存档/MHGU or /MH存档/MHXX. "
+                "JianguoYun WebDAV, fixed server dav.jianguoyun.com. The cloud folder is fixed to /MH存档/MHGU. "
                         + "Uploads never overwrite: every save gets a new name.",
-                "JianguoYun WebDAV, servidor fijo dav.jianguoyun.com. Los archivos están en /MH存档/MHGU o /MH存档/MHXX. "
+                "JianguoYun WebDAV, servidor fijo dav.jianguoyun.com. La carpeta en la nube es fija: /MH存档/MHGU. "
                         + "Subir nunca sobrescribe: cada partida recibe un nombre nuevo.",
-                "坚果云 WebDAV，服务器固定为 dav.jianguoyun.com。文件位于 /MH存档/MHGU 或 /MH存档/MHXX。"
+                "坚果云 WebDAV，服务器固定为 dav.jianguoyun.com。云端目录固定为 /MH存档/MHGU。"
                         + "上传不会覆盖：每次都会生成新文件名。"), 13, CREAM, false);
         intro.setGravity(Gravity.CENTER);
         intro.setPadding(0, dp(2), 0, dp(6));
@@ -206,20 +202,14 @@ public class CloudActivity extends Activity {
         account.addView(passwordRow);
         page.addView(account);
 
-        // ---- folder
+        // ---- fixed folder
         LinearLayout folderRow = actionRow();
         folderRow.setGravity(Gravity.CENTER_VERTICAL);
         TextView folderLabel = text(t("GAME", "JUEGO", "游戏"), 13, GOLD, true);
         folderLabel.setPadding(0, 0, dp(8), 0);
         folderRow.addView(folderLabel);
-        folderGu = button("MHGU (Switch)", true);
-        folderGu.setOnClickListener(v -> selectFolder(CloudCore.FOLDER_MHGU));
-        addAction(folderRow, folderGu, 150);
-        folderXx = button("MHXX (3DS)", false);
-        folderXx.setOnClickListener(v -> selectFolder(CloudCore.FOLDER_MHXX));
-        addAction(folderRow, folderXx, 150);
+        folderRow.addView(text("MHGU (Switch)  ·  /MH存档/MHGU", 13, CREAM, false));
         page.addView(folderRow);
-        paintFolder();
 
         // ---- actions
         LinearLayout actions = actionRow();
@@ -232,9 +222,6 @@ public class CloudActivity extends Activity {
         refreshButton = button(t("Refresh", "Actualizar", "刷新列表"), false);
         refreshButton.setOnClickListener(v -> refresh());
         addAction(actions, refreshButton, 130);
-        templateButton = button(t("MHXX template", "Plantilla MHXX", "MHXX 模板"), false);
-        templateButton.setOnClickListener(v -> pickTemplate());
-        addAction(actions, templateButton, 150);
         page.addView(actions);
 
         LinearLayout actions2 = actionRow();
@@ -293,47 +280,13 @@ public class CloudActivity extends Activity {
                 Math.min(end, passwordField.length()));
     }
 
-    private void paintFolder() {
-        boolean gu = CloudCore.FOLDER_MHGU.equals(folder);
-        folderGu.setTextColor(gu ? GOLD : CREAM);
-        folderGu.setBackground(plate(gu ? BRONZE : PANEL));
-        folderXx.setTextColor(gu ? CREAM : GOLD);
-        folderXx.setBackground(plate(gu ? PANEL : BRONZE));
-    }
-
-    private void selectFolder(String value) {
-        if (busy || value.equals(folder)) return;
-        folder = value;
-        paintFolder();
-        listBox.removeAllViews();
-        listStatus.setText(t("CLOUD SAVES", "PARTIDAS EN LA NUBE", "云端存档"));
-        persist();
-        if (CloudCore.FOLDER_MHXX.equals(folder)) {
-            File home = FilesFolder.get(this);
-            say(CloudCore.hasTemplate(home)
-                            ? t("MHXX selected. Upload converts the current MHGU save with the stored template.",
-                                    "MHXX seleccionado. Subir convierte tu partida MHGU con la plantilla guardada.",
-                                    "已选择 MHXX。上传时会用已保存的模板把当前 MHGU 存档转换为 3DS 存档。")
-                            : t("MHXX selected, but there is no template yet. Choose a 3DS system file first.",
-                                    "MHXX seleccionado, pero aún no hay plantilla. Elige antes un archivo system de 3DS.",
-                                    "已选择 MHXX，但还没有模板。请先选择一个 3DS 的 system 文件。"),
-                    false);
-        } else {
-            say(t("MHGU selected. Download and upload use the save format directly.",
-                    "MHGU seleccionado. Descargar y subir usan el formato directamente.",
-                    "已选择 MHGU。下载和上传直接使用该存档格式。"), false);
-        }
-    }
-
     // ---- preferences (never logged)
 
     private void loadPreferences() {
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         userField.setText(prefs.getString(PREF_USER, ""));
         passwordField.setText(prefs.getString(PREF_PASSWORD, ""));
-        String saved = prefs.getString(PREF_FOLDER, CloudCore.FOLDER_MHGU);
-        folder = CloudCore.FOLDER_MHXX.equals(saved) ? CloudCore.FOLDER_MHXX : CloudCore.FOLDER_MHGU;
-        paintFolder();
+        folder = CloudCore.FOLDER_MHGU;
     }
 
     private void persist() {
@@ -341,7 +294,6 @@ public class CloudActivity extends Activity {
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                 .putString(PREF_USER, userField.getText().toString().trim())
                 .putString(PREF_PASSWORD, passwordField.getText().toString())
-                .putString(PREF_FOLDER, folder)
                 .apply();
     }
 
@@ -447,30 +399,22 @@ public class CloudActivity extends Activity {
 
     private void upload() {
         if (!requireUser()) return;
-        final String chosen = folder;
         final WebDavClient client = client();
         start(t("Uploading…", "Subiendo...", "正在上传…"), () -> CloudCore.upload(
-                FilesFolder.get(this), SaveLayout.slot(this), chosen, client), name -> {
-            if (CloudCore.FOLDER_MHXX.equals(chosen)) {
-                return t("Uploaded " + name + " (converted from MHGU to MHXX).",
-                        "Subido " + name + " (convertido de MHGU a MHXX).",
-                        "已上传 " + name + "（已从 MHGU 转换为 MHXX）。");
-            }
-            return t("Uploaded " + name + ".", "Subido " + name + ".", "已上传 " + name + "。");
-        });
+                FilesFolder.get(this), SaveLayout.slot(this), CloudCore.FOLDER_MHGU, client), name ->
+                t("Uploaded " + name + ".", "Subido " + name + ".", "已上传 " + name + "。"));
     }
 
     private void refresh() {
         if (!requireUser()) return;
-        final String chosen = folder;
         final WebDavClient client = client();
         start(t("Reading the cloud list…", "Leyendo la lista...", "正在读取云端列表…"),
-                () -> client.list(chosen), items -> {
+                () -> client.list(CloudCore.FOLDER_MHGU), items -> {
                     showList(items);
                     return items.isEmpty()
-                            ? t("No saves in /MH存档/" + chosen + " yet.",
-                                    "Aún no hay partidas en /MH存档/" + chosen + ".",
-                                    "/MH存档/" + chosen + " 里还没有存档。")
+                            ? t("No saves in /MH存档/" + "MHGU" + " yet.",
+                                    "Aún no hay partidas en /MH存档/" + "MHGU" + ".",
+                                    "/MH存档/MHGU 里还没有存档。")
                             : t(items.size() + " save(s).", items.size() + " partida(s).",
                                     "共 " + items.size() + " 个存档。");
                 });
@@ -478,10 +422,9 @@ public class CloudActivity extends Activity {
 
     private void download(WebDavClient.Item item) {
         if (busy || !requireUser()) return;
-        final String chosen = folder;
         final WebDavClient client = client();
         start(t("Downloading and checking…", "Descargando y revisando...", "正在下载并校验…"), () ->
-                CloudCore.download(FilesFolder.get(this), SaveLayout.slot(this), chosen, item.name, client), file ->
+                CloudCore.download(FilesFolder.get(this), SaveLayout.slot(this), CloudCore.FOLDER_MHGU, item.name, client), file ->
                 t("Downloaded and staged: " + item.name + ". The current save is unchanged. "
                                 + "Press Restart and restore to apply it.",
                         "Descargado y preparado: " + item.name + ". La partida actual no cambió. "
@@ -539,34 +482,6 @@ public class CloudActivity extends Activity {
                 : "";
         if (date == null || date.isEmpty()) return size;
         return size.isEmpty() ? date : date + " · " + size;
-    }
-
-    private void pickTemplate() {
-        if (busy) return;
-        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-        intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.setType("*/*");
-        try {
-            startActivityForResult(intent, PICK_TEMPLATE);
-        } catch (ActivityNotFoundException e) {
-            say(t("This device has no file picker.", "Este dispositivo no tiene selector de archivos.",
-                    "此设备没有可用的文件选择器。"), true);
-        }
-    }
-
-    @Override
-    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode != PICK_TEMPLATE || resultCode != RESULT_OK || data == null || data.getData() == null) return;
-        final Uri uri = data.getData();
-        start(t("Checking the MHXX template…", "Revisando la plantilla MHXX...", "正在检查 MHXX 模板…"), () -> {
-            try (InputStream in = getContentResolver().openInputStream(uri)) {
-                CloudCore.importTemplate(FilesFolder.get(this), in);
-            }
-            return null;
-        }, ignored -> t("MHXX template saved (4,726,152 bytes). Uploading in MHXX converts the current save.",
-                "Plantilla MHXX guardada (4.726.152 bytes). Subir en MHXX convierte la partida actual.",
-                "已保存 MHXX 模板（4,726,152 字节）。在 MHXX 中上传时会转换当前存档。"));
     }
 
     private void restart() {
