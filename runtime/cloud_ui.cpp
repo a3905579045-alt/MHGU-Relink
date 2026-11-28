@@ -33,6 +33,8 @@ static std::vector<CloudItem> g_items;
 
 static char g_email[128], g_password[128];
 
+static const char *T(const char *english) { return settings_text(config_language(), english); }
+
 static void mkdirs(const char *path) {
     char tmp[1200];
     snprintf(tmp, sizeof tmp, "%s", path);
@@ -85,8 +87,8 @@ static void start_test(void) {
     std::thread([user, pass]() {
         char why[512] = "";
         int r = cloud_test(user.c_str(), pass.c_str(), why, sizeof why);
-        set_status(r == 0 ? settings_text(config_language(), "Connected to JianguoYun.")
-                          : (why[0] ? why : "Connection failed."));
+        set_status(r == 0 ? T("Connected to JianguoYun.")
+                          : (why[0] ? why : T("Connection failed.")));
         g_busy = false;
     }).detach();
 }
@@ -103,7 +105,7 @@ static void start_list(void) {
         {
             std::lock_guard<std::mutex> l(g_lock);
             g_items.assign(items, items + (r == 0 && count > 0 ? count : 0));
-            g_status = r == 0 ? (count ? "Cloud saves loaded." : "No cloud saves yet.") : (why[0] ? why : "Could not list the cloud folder.");
+            g_status = r == 0 ? (count ? T("Cloud saves loaded.") : T("No cloud saves yet.")) : (why[0] ? why : T("Could not list the cloud folder."));
         }
         g_busy = false;
     }).detach();
@@ -126,7 +128,7 @@ static void start_upload(void) {
     std::thread([user, pass, path, name]() {
         char why[512] = "";
         int r = cloud_upload(user.c_str(), pass.c_str(), path.c_str(), name.c_str(), why, sizeof why);
-        set_status(r == 0 ? "Uploaded and read back: the cloud save matches." : (why[0] ? why : "Upload failed."));
+        set_status(r == 0 ? T("Uploaded and read back: the cloud save matches.") : (why[0] ? why : T("Upload failed.")));
         g_busy = false;
     }).detach();
 }
@@ -142,8 +144,8 @@ static void start_download(const std::string &name) {
     std::thread([user, pass, name, pending]() {
         char why[512] = "";
         int r = cloud_download(user.c_str(), pass.c_str(), name.c_str(), pending.c_str(), why, sizeof why);
-        set_status(r == 0 ? "Downloaded and verified. Restart the game to apply it (Settings > Restart)."
-                          : (why[0] ? why : "Download failed."));
+        set_status(r == 0 ? T("Downloaded and verified. Restart the game to apply it (Settings > Restart).")
+                          : (why[0] ? why : T("Download failed.")));
         g_busy = false;
     }).detach();
 }
@@ -152,21 +154,19 @@ void cloud_prepare(void) { load_ini(); }
 
 // The widgets, without a window of their own: the Settings menu's Cloud page draws them in its list child.
 void cloud_draw_contents(void) {
-    ImGui::TextWrapped("%s", settings_text(config_language(),
-        "JianguoYun WebDAV. Use an application password, not your account password. The save is checked before it is "
-        "written; a downloaded restore is applied at the next start."));
+    ImGui::TextWrapped("%s", T("JianguoYun WebDAV. Use an application password, not your account password. The save is checked before it is written; a downloaded restore is applied at the next start."));
     ImGui::Separator();
     ImGui::SetNextItemWidth(-1);
-    ImGui::InputTextWithHint("##email", "JianguoYun email", g_email, sizeof g_email);
+    ImGui::InputTextWithHint("##email", T("JianguoYun email"), g_email, sizeof g_email);
     ImGui::SetNextItemWidth(-1);
-    ImGui::InputTextWithHint("##password", "Application password", g_password, sizeof g_password,
+    ImGui::InputTextWithHint("##password", T("Application password"), g_password, sizeof g_password,
                              ImGuiInputTextFlags_Password);
-    if (ImGui::Button("Test connection")) start_test();
+    if (ImGui::Button(T("Test connection"))) start_test();
     ImGui::SameLine();
-    if (ImGui::Button("Upload current save")) start_upload();
+    if (ImGui::Button(T("Upload current save"))) start_upload();
     ImGui::SameLine();
-    if (ImGui::Button("Refresh list")) start_list();
-    if (g_busy) ImGui::SameLine(), ImGui::TextUnformatted("Working...");
+    if (ImGui::Button(T("Refresh list"))) start_list();
+    if (g_busy) ImGui::SameLine(), ImGui::TextUnformatted(T("Working..."));
     ImGui::Separator();
 
     std::vector<CloudItem> items;
@@ -178,14 +178,14 @@ void cloud_draw_contents(void) {
     }
     float width = ImGui::GetContentRegionAvail().x;
     if (items.empty()) {
-        ImGui::TextUnformatted(status.empty() ? "No cloud saves loaded. Press Refresh list." : status.c_str());
+        ImGui::TextUnformatted(status.empty() ? T("No cloud saves loaded. Press Refresh list.") : status.c_str());
     } else {
-        ImGui::TextUnformatted("Cloud saves (newest first)");
+        ImGui::TextUnformatted(T("Cloud saves (newest first)"));
         if (ImGui::BeginTable("cloud-items", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY,
                               ImVec2(0, std::max(120.f, ImGui::GetContentRegionAvail().y * .55f)))) {
-            ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
-            ImGui::TableSetupColumn("Date", ImGuiTableColumnFlags_WidthFixed, width * .22f);
-            ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, width * .09f);
+            ImGui::TableSetupColumn(T("Name"), ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn(T("Date"), ImGuiTableColumnFlags_WidthFixed, width * .22f);
+            ImGui::TableSetupColumn(T("Size"), ImGuiTableColumnFlags_WidthFixed, width * .09f);
             ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, width * .16f);
             ImGui::TableHeadersRow();
             for (int i = 0; i < (int)items.size(); i++) {
@@ -197,7 +197,7 @@ void cloud_draw_contents(void) {
                 ImGui::TableNextColumn();
                 ImGui::Text("%.1f KB", items[i].size / 1024.0);
                 ImGui::TableNextColumn();
-                if (ImGui::Button((std::string("Download##") + std::to_string(i)).c_str()) && !g_busy)
+                if (ImGui::Button((std::string(T("Download")) + "##" + std::to_string(i)).c_str()) && !g_busy)
                     start_download(items[i].name);
             }
             ImGui::EndTable();
