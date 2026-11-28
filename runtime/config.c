@@ -45,6 +45,15 @@
 #define BOLD_TEXT_DEFAULT 0
 #define BOLD_TEXT_DEFAULT_INI "Off"
 #endif
+// [HDR] UnclampedScene: off by default on Android (every scene target in 16-bit float doubles the frame's colour
+// bandwidth, which phones' GPUs can least afford: HDR was reported very laggy there)
+#ifdef __ANDROID__
+#define HDR_SCENE_DEFAULT 0
+#define HDR_SCENE_DEFAULT_INI "Off"
+#else
+#define HDR_SCENE_DEFAULT 1
+#define HDR_SCENE_DEFAULT_INI "On"
+#endif
 // (designated: a new field in config.h needs its default here, and nowhere else)
 #define CONFIG_DEFAULT_VALUES                                                                       \
     /* [Display] */                                                                                 \
@@ -93,7 +102,7 @@
     .hdr_highlight_saturation = 82.0f,                                                          \
     .hdr_flare = 0.0f,                                                                          \
     .hdr_bloom = 100.0f,                                                                        \
-    .hdr_scene = 1,                                                                             \
+    .hdr_scene = HDR_SCENE_DEFAULT,                                                             \
     .hdr_format = HDR_FORMAT_AUTO,                                                              \
     .hdr_analysis = 0,                                                                          \
     /* [Performance] */                                                                             \
@@ -145,6 +154,7 @@
     .mouse_smoothing = 0.0f,                                                                        \
     .mouse_capture = MOUSE_CAPTURE_CLICK,                                                           \
     .menu_mouse = 1,                                                                                \
+    .mouse_input = 1,                                                                               \
     /* [Keybinds] */                                                                                \
     .binds = DEFAULT_BINDS,                                                                         \
     /* [Multiplayer] */                                                                             \
@@ -399,10 +409,10 @@ static const char DEFAULT_INI[] =
     "Bloom = 100\n"
     "\n"
     "; Everything the game renders (the 3D scene, depth of field, bloom) is 16-bit float, not only the post-processing,\n"
-    "; so the sun, fire and sparks keep their brightness and glow. Turn it off if anything looks wrong with HDR. Not in\n"
-    "; the settings menu\n"
-    "; Default: On\n"
-    "UnclampedScene = On\n"
+    "; so the sun, fire and sparks keep their brightness and glow. Turn it off if anything looks wrong with HDR. It costs\n"
+    "; GPU time: off by default on Android. Not in the settings menu\n"
+    "; Default: On (Off on Android)\n"
+    "UnclampedScene = " HDR_SCENE_DEFAULT_INI "\n"
     "\n"
     "; The HDR signal: Auto (HDR10 where the display offers it, else scRGB), HDR10 (10-bit PQ) or scRGB (16-bit linear).\n"
     "; Not in the settings menu\n"
@@ -549,6 +559,11 @@ static const char DEFAULT_INI[] =
     "; camera, no pointer shows up by itself, and the mouse buttons do what the Keybinds give them everywhere\n"
     "; Default: On\n"
     "MenuMouse = On\n"
+    "\n"
+    "; Off: the game takes nothing from the mouse - no camera, no clicks, no menu pointer - and a touch screen's taps\n"
+    "; (a Steam Deck's) can't press anything either. The keyboard still works. For playing on a controller only\n"
+    "; Default: On\n"
+    "MouseInput = On\n"
     "\n"
     "[Touch]\n"
     "; The controls on the screen (a phone): Auto shows them while no controller is connected\n"
@@ -1203,6 +1218,7 @@ const ConfigSetting g_settings[] = {
     {"Mouse", "MouseSmoothing", SET_FLOAT, F(mouse_smoothing), 0, 0.0f, 0.9f, NULL, NULL, false, ERR_MOUSE},
     {"Mouse", "MouseCapture", SET_CHOICE, F(mouse_capture), 0, 0, 0, "Click,Hunt", NULL, false, ERR_MISC},
     ON_OFF("Mouse", "MenuMouse", menu_mouse, false),
+    ON_OFF("Mouse", "MouseInput", mouse_input, false),
     ON_OFF("Controls", "PhoneRumble", phone_rumble, false),
     ON_OFF("Controls", "LockOn", lock_on, false),
     ON_OFF("Controls", "PersistentLockOn", persistent_lock_on, false),
@@ -1732,11 +1748,46 @@ static void append_missing_sections(const char *path, const char *seen) {
     if (o) fclose(o);
 }
 
+#ifdef __ANDROID__
+// [HDR] UnclampedScene's default became Off on Android (HDR_SCENE_DEFAULT). An ini written before says On right under
+// the old "; Default: On" line: the template wrote that pair, not the player (it is not in the settings menu), so it is
+// turned to the new default once. A changed value or comment is left alone; the new comment never matches again.
+static void migrate_hdr_scene(const char *path) {
+    static const char old_cmt[] = "; Default: On", old_val[] = "UnclampedScene = On";
+    static char buf[256 * 1024];
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    bool whole = feof(f);
+    fclose(f);
+    if (!whole) return;
+    buf[n] = 0;
+    char *v = strstr(buf, old_val), *after = v ? v + sizeof old_val - 1 : NULL;
+    if (!v || v == buf || v[-1] != '\n' || (*after && *after != '\r' && *after != '\n')) return;
+    char *e = v - 1;  // (the end of the line before)
+    if (e > buf && e[-1] == '\r') e--;
+    char *c = e - (sizeof old_cmt - 1);
+    if (c < buf || strncmp(c, old_cmt, sizeof old_cmt - 1) || (c > buf && c[-1] != '\n')) return;
+    char tmp[1200];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *o = fopen(tmp, "wb");
+    if (!o) return;
+    bool ok = fwrite(buf, 1, (size_t)(c - buf), o) == (size_t)(c - buf);
+    ok = ok && fputs("; Default: On (Off on Android)", o) >= 0 && fwrite(e, 1, (size_t)(v - e), o) == (size_t)(v - e);
+    ok = ok && fputs("UnclampedScene = Off", o) >= 0 && fputs(after, o) >= 0;
+    if (fclose(o) || !ok || rename(tmp, path)) { remove(tmp); return; }
+    LOG("[config] UnclampedScene: now Off by default on Android (it costs GPU time), %s updated\n", path);
+}
+#endif
+
 void config_load(void) {
     memset(touch_weapon_combo_seen, 0, sizeof touch_weapon_combo_seen);
     memset(touch_weapon_combo_pad_seen, 0, sizeof touch_weapon_combo_pad_seen);
     char path[1100];
     config_path(path, sizeof path);
+#ifdef __ANDROID__
+    migrate_hdr_scene(path);
+#endif
     FILE *f = fopen(path, "r");
     if (!f) {
         FILE *o = fopen(path, "w");

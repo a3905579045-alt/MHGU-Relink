@@ -637,6 +637,7 @@ bool equal(const Config &a, const Config &b) {
     SAME(mouse_smoothing);
     SAME(mouse_capture);
     SAME(menu_mouse);
+    SAME(mouse_input);
     SAME(aspect_ratio);
     SAME(fov);
     SAME(ui_anchor);
@@ -2266,6 +2267,7 @@ void reset_section() {
         c.mouse_smoothing = f.mouse_smoothing;
         c.mouse_capture = f.mouse_capture;
         c.menu_mouse = f.menu_mouse;
+        c.mouse_input = f.mouse_input;
         c.touch_controls = f.touch_controls;
         c.touch_hud = f.touch_hud;
         c.touch_auto_r = f.touch_auto_r;
@@ -2928,6 +2930,7 @@ void mouse_rows(std::vector<Row> &r) {
     number(r, "mouse.smooth", tr("Mouse smoothing"), &c.mouse_smoothing, lo("MouseSmoothing"), hi("MouseSmoothing"), .05f, ini("MouseSmoothing"));
     add_bool(r, "mouse.menus", "Mouse in menus", &c.menu_mouse, ini("MenuMouse"));
     r.back().help = tr("The mouse in the game's menus: the pointer shows, the option under it is selected, a left click picks it and a right click backs out (in towns too: left click talks). Off: as before version 0.17, the mouse only turns the camera, no pointer shows up by itself, and the mouse buttons do what the Keybinds give them everywhere.");
+    add_bool(r, "mouse.input", "Mouse input", &c.mouse_input, ini("MouseInput"));
     add_choice(r, "mouse.capture", "Mouse capture", c.mouse_capture, {tr("Click"), tr("Hunt")},
                [](int v) { c.mouse_capture = v; }, ini("MouseCapture"));
     action(r, "keybinds", tr("Keybinds"), []() { push(View::Keybinds, "bind.0"); });

@@ -157,6 +157,7 @@ final class DualScreen {
                 }
             });
             setContentView(view);
+            GameActivity.hideFromAccessibility(getWindow());  // (no green accessibility focus box on it either)
         }
     }
 }

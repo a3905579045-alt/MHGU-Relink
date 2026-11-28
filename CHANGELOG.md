@@ -2,8 +2,21 @@
 
 ## 未发布
 
+- **鼠标/触屏输入修复**：新增 `[Mouse] MouseInput`（设置 → 控制 → 键盘与鼠标，默认开启）。关闭后游戏完全不接收鼠标（不转镜头、不点击、不显示菜单指针），适合触摸屏把点按当作真实鼠标的设备（如 gamescope 下的 Steam Deck）。触摸屏点按（`SDL_TOUCH_MOUSEID`）不再持续按住按键，但仍可点击菜单、捕获鼠标并拖动镜头；菜单、聊天框或文本输入截获事件时，鼠标释放也会正常松开按键。控制命令新增 `touchbtn` / `btnstat`。
+- **安卓辅助功能焦点**：游戏画面与下屏 Presentation 不再进入辅助功能焦点，避免无障碍服务在整屏绘制绿色焦点框。
+- **安卓音频与摇杆延迟**：AAudio 周期从 20 ms 降到 10 ms（480 帧，`SDL_AUDIO_DEVICE_SAMPLE_FRAMES` 可覆盖），音频路径缓冲随之缩短；Android 11+ 请求无缓冲摇杆分发，减少摇杆/扳机/十字键的一帧批处理延迟。
+- **HDR：安卓默认关闭 UnclampedScene**：场景目标使用 16 位浮点会令每帧颜色带宽翻倍，是手机 GPU 上 HDR 开销的主要来源。安卓默认改为 Off；旧版 ini 中模板写入的 `; Default: On` + `UnclampedScene = On` 组合只会自动迁移一次，改过值或注释的文件保持不变。桌面仍默认开启。
+- **手柄振动诊断**：手柄日志显示 SDL 能否振动该手柄，`SDL_RumbleGamepad` 失败时只记录一次；不改变现有 Haptics/手机振动实现。
+- **高帧率怪物攻击判定修复**：怪物攻击（`+0x6d == 2`）的判定窗口在开始时拉伸到 Switch 30 fps 的最后一个判定点（`delay + open` 之后第一个 `2 × 速度` 的倍数），使燼滅刃斬龍的黑尾砸地这类窗口末尾才触地的攻击在 60/120 fps 下不再从尾根空刀；30 fps 及以下不变。`MHGU_NO_ATKSTEP=1` 还原，`MHGU_LOG_ATKSTEP=1/2` 记录（`MHGU_ATKTRACE=1` 改为原来的攻击对象跟踪）。
+- **近战判定调试开关**：`MHGU_COLLTRACE=1/2` 跟踪怪物攻击的逐形状测试（`MHGU_COLLTRACE_PL=1` 改为跟踪自己的攻击），`MHGU_PLCOLL=1/2` 跟踪自己攻击怪物的判定与命中（=2 丢弃命中以便整段窗口都测试），`MHGU_HB_BLACK=1` / `MHGU_HB_RAGE=1` 在每次 emact 前强制燼滅刃斬龍黑尾/愤怒，`MHGU_SUMMON_NOPIN=1` 与 `MHGU_SUMMON_WALK=<单位/秒>` 控制召唤测试中的猎人固定/走动。
 - **怪物体力缩放对齐上游**：倍率范围改为 0.5–10，村任务在集会所的 `HubHP` 下限为 1；旧存档或旧版主机发来的 0.05–20 数值会钳制到新范围，而不是被丢弃。
 - **跨平台联机改为自动**：移除 `Crossplay = Off/Ryujinx/Room/Mixed` 开关和手动混合模式。填写 `RyuServers`/`RyuHost` 即启用 Ryujinx，填写 `RoomServer`/`RoomHost` 即启用 suyu 兼容房间；两者都填时自动桥接为同一集会所。与上游 Recomp 的当前行为一致。
+- **行走瞄准鼠标控制**：弓弩行走瞄准时，鼠标上下俯仰直接控制瞄准，左右转向立即带动猎人与准星，不再像摇杆那样缓慢跟随镜头；站立瞄准与移动中蓄力的弓保持原行为。
+- **纹理槽位丢失修复**（上游 `4ebb274`）：游戏的纹理/采样器描述符槽位位图由多个线程无锁修改，偶尔会把仍在使用的渲染目标槽位分给新纹理，于是在任务开始等加载高峰后整屏叠上一层半透明场景贴图。现在四个槽位函数在同一互斥锁下运行，并在搜索前把仍注册着纹理的槽位重新标为占用；`MHGU_TEXSLOT_LOCK=0` 还原为无锁，`MHGU_TEXSLOT_KEEP=0`、`MHGU_TEXSLOT_DROP=<slot>@<n>`、`MHGU_TEXSLOT_STATS=1` 用于对照与复现。日志新增 `[texslots]`、`[texreg]`（槽位被复用）与 `[ghost]`（全屏后处理读到了别的纹理），`MHGU_DUMP_DRAWS=1` 的绘制行也带上贴图列表。
+- **HDR 直出窗口**（上游 `db64bda`）：HDR 下若该帧没有需要绘制的 overlay/加载指示器/截图请求，游戏画面经 `present.frag.out` 直接编码进窗口图，跳过每帧写读整张 RGBA16F 合成图、一次完整屏障与一个 render pass（手机 2400×1080 约 40 MB/帧）。`MHGU_HDR_COMPOSE=1` 强制保持原来的合成路径；加载画面与截图仍走合成图。
+- **HDR 管线预构建**（上游 `ed23c2a`）：`pipelines.list` 现在记录哪些管线只有 HDR 使用（16F 目标、颜色分级/Bloom/HUD 的 HDR 变体）。SDR 启动时跳过这些记录；窗口切到 HDR（或 UnclampedScene 改变）时一次性预构建，UnclampedScene 开启时还为 RGBA8 目标预建 16F 孪生。首次在手机上进入集会所不再边玩边建 ~130 条管线。`extras/pipelines.list` 与安卓 assets 同步更新（904 → 1004 条，其中 51 条 HDR 专用）。
+- **Windows 混合显卡**（上游 `18642ba`）：导出 `NvOptimusEnablement` / `AmdPowerXpressRequestHighPerformance`，Optimus/AMD 双显卡笔记本不再把程序放到核显，NVIDIA GPU 也不会从 Vulkan 设备列表里消失。
+- **Windows Switch 2 手柄**（上游 `f3517a9`）：Windows 改为随包构建带 libusb 的 `SDL3.dll` 并附带 `libusb-1.0.dll`，Switch 2 Pro / Joy-Con 2 / NSO GameCube 手柄可通过 USB 初始化；`SDL3=system` 仍可退回 MSYS2 的 SDL3（无 libusb）。
 
 ## 0.3.5（2026-11-28）
 

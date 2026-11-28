@@ -54,6 +54,7 @@ void hitsync_init(void);  // multiplayer: hits as the hunter who made them saw t
 void partsync_init(void);  // multiplayer: part breaks reach the other games at once (runtime/net/partsync.c)
 void emsync_init(void);  // multiplayer: small monsters, with each action's flood capped (runtime/net/emsync.c)
 void shellstep_init(void);  // Pierce shots' spacing at high frame rates (runtime/hle/shellstep.c)
+void atkstep_init(void);  // monster attack windows tested last where the 30 fps game tests them (runtime/hle/atkstep.c)
 void dummy_init(void);  // (debug) MHGU_DUMMY: a large monster held in front of the hunter, for testing attacks (runtime/hle/dummy.c)
 
 // Cheat codes (Atmosphere's format) from the .txt files in cheats/, beside mods/ (runtime/cheats.c)

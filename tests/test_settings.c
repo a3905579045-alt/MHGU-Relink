@@ -314,6 +314,20 @@ static void combo_text_bounds(void) {
 int main(int argc, char **argv) {
     assert(argc == 2);
     assert(!config_live_touch_auto_r()); // Before the first load the live default must also be Off.
+    assert(config_live_mouse_input()); // [Mouse] MouseInput defaults On.
+    char mouse_help[2048];
+    assert(config_help("MouseInput", mouse_help, sizeof mouse_help) && strstr(mouse_help, "Off: the game takes nothing from the mouse"));
+    assert(!strcmp(settings_text(1, "Mouse input"), "Entrada del ratón"));
+    assert(!strcmp(settings_text(2, "Mouse input"), "鼠标输入"));
+    assert(!strcmp(settings_text(1, "Off: the game takes nothing from the mouse - no camera, no clicks, no menu pointer - and a touch screen's taps"),
+           "Desactivado: el juego no toma nada del ratón (ni cámara, ni clics, ni puntero de menús), y los toques de una pantalla táctil"));
+    assert(settings_help_zh("MouseInput") && strstr(settings_help_zh("MouseInput"), "关闭"));
+    {  // ([Monster HP] clamps an older version's or a hub host's out-of-range value)
+        Config clamped = config_defaults();
+        assert(config_parse(config_setting("1Player"), "0.05", &clamped) && clamped.hp.scale[0] == HP_SCALE_MIN);
+        assert(config_parse(config_setting("1Player"), "20", &clamped) && clamped.hp.scale[0] == HP_SCALE_MAX);
+        assert(config_parse(config_setting("HubHP"), "0.5", &clamped) && clamped.hp.village == HP_VILLAGE_MIN);
+    }
     const char *path = argv[1];
     FILE *f = fopen(path, "wb"); assert(f);
     fputs("; Keep this comment\r\n[Display]\r\nMode = Borderless Window\r\nResolution = Desktop\r\nRenderResolution = Auto\r\n"
@@ -334,6 +348,7 @@ int main(int argc, char **argv) {
     assert(g_config.width == 900 && fabsf(g_config.fov - 1.6f) < 0.001f);
     assert(c.hp.quests == 2 && c.language == 0 && c.button_icons == 0);
     assert(!c.draw_grass && !config_grass_draw());
+    assert(c.mouse_input == 1 && config_live_mouse_input() == 1);  // (a file without MouseInput keeps the default)
     assert(c.touch_auto_r == 0 && config_live_touch_auto_r() == 0);
     assert(c.touch_floating == 0 && config_live_touch_floating() == 0);
     assert(!c.persistent_lock_on && !config_live_persistent_lock_on());
@@ -345,7 +360,7 @@ int main(int argc, char **argv) {
     assert(fabsf(config_live_fov()-1.6f)<0.001f && fabsf(config_live_fps()-144.5f)<0.001f);
     float camera_before=camera_fovy(0.5f,g_render_aspect);
     c.menu_confirm = MENU_CONFIRM_SOUTH; c.menu_scale = 170; c.fps = 120; c.fov = 1.2f; c.volume = 25; c.confirm_exit = 0; c.language = 1; c.button_icons = 2;
-    c.fxaa=0; c.msaa=4; c.vsync=0; c.face_buttons=FACE_LABEL; c.background_input=0; c.mouse_sensitivity=2.5f; c.mouse_sensitivity_y=1.5f; c.mouse_invert_y=1; c.mouse_smoothing=0.5f; c.mouse_capture=MOUSE_CAPTURE_HUNT;
+    c.fxaa=0; c.msaa=4; c.vsync=0; c.face_buttons=FACE_LABEL; c.background_input=0; c.mouse_sensitivity=2.5f; c.mouse_sensitivity_y=1.5f; c.mouse_invert_y=1; c.mouse_smoothing=0.5f; c.mouse_capture=MOUSE_CAPTURE_HUNT; c.mouse_input=0;
     c.touch_auto_r = 0;
     c.touch_floating = 1;
     c.persistent_lock_on = 1;
@@ -357,6 +372,7 @@ int main(int argc, char **argv) {
     assert(config_live_touch_floating());
     assert(config_live_persistent_lock_on());
     assert(config_live_mouse_sensitivity_y()==1.5f && config_live_mouse_invert_y()==1 && config_live_mouse_smoothing()==0.5f && config_live_mouse_capture()==MOUSE_CAPTURE_HUNT);
+    assert(!config_live_mouse_input());
     assert(config_live_mouse_sensitivity()==2.5f && camera_fovy(0.5f,g_render_aspect)<camera_before);
     assert(camera_fovy(0.5f,g_render_aspect*1.002f)<camera_before && camera_fovy(0.5f,g_render_aspect*1.1f)==0.5f); // (pixel rounding)
     float aspect_was=g_render_aspect; uint32_t size_was[2]={g_render_size[0],g_render_size[1]};
@@ -647,6 +663,7 @@ int main(int argc, char **argv) {
     assert(!strcmp(roundtrip.room_server, "localhost:24873") && !strcmp(roundtrip.room_name, "roundtrip-room"));
     assert(!strcmp(roundtrip.room_password, "room-test"));
     assert(roundtrip.touch_auto_r && !roundtrip.touch_floating && roundtrip.touch_show[TB_DPAD] == dpad);
+    assert(!roundtrip.mouse_input && !config_live_mouse_input());
     // [Voice]: the defaults, then the values saved for runtime/voice.c's gain getters
     Config voice = config_editable();
     assert(voice.voice_mode == VOICE_OFF && voice.mic_volume == 100 && voice.voice_volume == 70 && !voice.noise_suppression);

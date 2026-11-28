@@ -1410,6 +1410,18 @@ void overlay_draw(VkCommandBuffer cb, const OverlayTarget *t) {
 #endif
 }
 
+bool overlay_busy(void) {
+#ifndef MHGU_NULL_BACKEND
+    if (!g_enabled) return false;
+    // (overlay_draw's loading indicator: only while the setting is on and the loading screen's has not ended)
+    if (g_config.loading_indicator && !g_loading_t0 && !g_loading_over && g_present_count < 60) return true;
+    std::lock_guard<std::mutex> l(g_snap_lock);
+    return g_snap.Valid && g_snap.CmdListsCount && g_snap.TotalVtxCount;
+#else
+    return false;
+#endif
+}
+
 // (the loading screen's thread, holding the Vulkan lock) If the game's thread is building its overlay frame, nothing:
 // its frames have begun, the game's first is near. (Only tried, never waited for: the game's thread takes the Vulkan
 // lock inside its frame, for texture uploads.)

@@ -913,6 +913,43 @@ static void auto_r_regression() {
     saved_choice(0);
     puts("PASS: automatic-running switch (AutoR) follows Floating left stick; draft, Save, Cancel, Discard, persisted On/Off and Reset Controls work without changing manual R or floating-stick choices");
 }
+static void mouse_input_regression() {
+    // (called with Controls > Keyboard & Mouse open; the section's earlier reset may still be unsaved)
+    seek_row("mouse.input");
+    assert(config_editable().mouse_input == 1 && config_live_mouse_input() == 1);
+    confirm();
+    assert(settings_panel_dirty());
+    assert(config_live_mouse_input() == 1);  // (the draft only: Save publishes it)
+    back();  // (out of the section)
+    seek_row("save");
+    confirm();
+    assert(!settings_panel_dirty());
+    assert(!config_editable().mouse_input && !config_live_mouse_input());
+    {
+        std::ifstream in("obj/settings-test/panel-settings.ini", std::ios::binary);
+        const std::string ini((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        assert(ini.find("MouseInput = Off") != std::string::npos);
+    }
+    open_sub(0, 1);  // (Controls > Keyboard & Mouse again)
+    seek_row("mouse.input");
+    assert(!config_editable().mouse_input && !config_live_mouse_input());
+    confirm();
+    assert(settings_panel_dirty());
+    assert(!config_live_mouse_input());  // (still the saved Off)
+    back();
+    seek_row("save");
+    confirm();
+    assert(!settings_panel_dirty());
+    assert(config_editable().mouse_input == 1 && config_live_mouse_input() == 1);
+    {
+        std::ifstream in("obj/settings-test/panel-settings.ini", std::ios::binary);
+        const std::string ini((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        assert(ini.find("MouseInput = On") != std::string::npos);
+    }
+    open_sub(0, 1);
+    seek_row("keybinds");  // (where the caller goes on from)
+    puts("PASS: Mouse input defaults On in the real settings rows, its off/on draft publishes only on Save, and the INI records both");
+}
 // Capture the actual phone-style settings draw lists on the host, not a mockup or an Android/game screenshot.
 static void template_previews() {
     assert(SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS));
@@ -1241,6 +1278,7 @@ int main(int argc, char **argv) {
     confirm();
     back();
     selected("keybinds");
+    mouse_input_regression();
     // The Game actions screen: the tabs over the drawing (Hunt | Town and Hub | Menus | Keys) answer the mouse
     down();
     selected("actions");

@@ -54,6 +54,8 @@ cd build && ./mhgu-relink <游戏目录>
 ```
 
 生成游戏代码、`.so` / `.dll` / `.id` 的区别与 Windows 单独编译工具见 [docs/pc.md](docs/pc.md#生成游戏代码so--dll--id)。
+Windows 首次构建会下载并编译 SDL 3.4.18（需要 MSYS2 的 `cmake` 与 `libusb`），产出随包附带的 `SDL3.dll`
+（含 libusb，Switch 2 手柄可用）和 `libusb-1.0.dll`。
 
 ## 快速开始（Android）
 
@@ -74,7 +76,7 @@ Android APK 不包含游戏代码。安装后请在所选游戏文件夹中提�
   只服务 Recomp 时建议 hub 加 `-min-proto 3`。
 - **模拟器 Crossplay**：无需模式开关；填 `RyuServers`/`RyuHost` 启用 Ryujinx，填 `RoomServer`/`RoomHost` 启用 suyu 房间，
   两者都填时自动共用同一集会所。详见 [docs/online.md](docs/online.md#crossplayryujinx--suyu)。
-- 公共测试服务器：`114.66.25.224`（RyuLdn `30456/tcp`，suyu 房间 `24872/udp`，hub `39510/tcp`）。
+- 公共测试服务器：`114.66.25.224`（RyuLdn `30456/tcp`，suyu 房间 `24872/udp`，hub `39510/tcp+udp`）。
 
 ## 测试
 

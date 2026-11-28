@@ -90,7 +90,10 @@ make -j12 PLATFORM=windows GAME=E:/path/to/MHGU-1.4
 # build/mhgugame.dll 和 obj/gamelib.id
 ```
 
-需要 MSYS2 clang/lld 以及 SDL3、shaderc、FFmpeg、Vulkan 头。`mhgugame.dll` 必须由**同一份源码和同一套
+需要 MSYS2 clang/lld 以及 CMake、libusb、shaderc、FFmpeg、Vulkan 头。SDL3 不用装：`make` 会下载 SDL
+3.4.18 的源码，用 libusb 支持（Switch 2 手柄所需的 USB 传输）编译 `build/SDL3.dll` 并随包附带 MSYS2 的
+`libusb-1.0.dll`；想改用 MSYS2 自带的 SDL3 包，加 `SDL3=system`（该包不含 libusb，Switch 2 手柄不会出现）。
+`mhgugame.dll` 必须由**同一份源码和同一套
 Windows 编译参数**生成；换一台机器只复制 DLL 而不复制匹配的 `mhgu-relink.exe`，启动时会被 ID 检查拒绝。
 Windows 下没有单独的 `.id` 加载逻辑，ID 已经嵌在 DLL 里。
 
@@ -115,7 +118,7 @@ APK 不自带游戏代码；`libmhgugame.so` / `.id` 必须与当前 APK 的 `ga
 
 ## 从源码构建
 
-依赖：clang/clang++、CMake、Ninja、Rust、SDL3、Vulkan loader、shaderc、FFmpeg（也可用项目内置构建）。
+依赖：clang/clang++、CMake、Ninja、Rust、SDL3（含 libusb 开发文件，Switch 2 手柄）、Vulkan loader、shaderc、FFmpeg（也可用项目内置构建）。
 
 ```sh
 cargo build --release -p mhgu-link-ffi -p mhgu-crossplay
@@ -126,12 +129,13 @@ cd build && ./mhgu-relink /path/to/MHGU-1.4
 
 常用选项：
 
-- `SDL3=system SHADERC=system FFMPEG=system`：使用系统库
+- `SDL3=system`：改用系统（Windows：MSYS2 包）的 SDL3，不自带 libusb，Switch 2 手柄不可用
+- `SHADERC=system FFMPEG=system`：使用系统库
 - `make test-lift`：用 Unicorn 差分测试重编译器
 - `make test-settings`、`make test-settings-locale`：设置与翻译测试
 - `make dist VERSION=x.y.z`：生成发布压缩包
 
-Windows 使用 MSYS2 UCRT64：安装 clang/lld/pkgconf/SDL3/shaderc/nasm/Vulkan 头与 loader，然后执行
+Windows 使用 MSYS2 UCRT64：安装 clang/lld/pkgconf/cmake/libusb/shaderc/nasm/Vulkan 头与 loader，然后执行
 `make gen GAME=...` 与 `make -j4 GAME=...`。
 
 ## 操作
