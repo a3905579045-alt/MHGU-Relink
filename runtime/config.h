@@ -38,8 +38,11 @@ enum {
 
 // [Monster HP]: factors on the HP multiplier of Hub-type quests' large monsters
 #define HP_QUESTS_MAX 256
-#define HP_SCALE_MIN 0.05f
-#define HP_SCALE_MAX 20.0f
+#define HP_SCALE_MIN 0.5f
+#define HP_SCALE_MAX 10.0f
+#define HP_VILLAGE_MIN 1.0f  // [Village Quests] HubHP: never below the Village quest's own HP
+// v clamped to lo..HP_SCALE_MAX (a value saved by an older version, or a hub host's); NaN gives lo
+static inline float hp_clamp(float v, float lo) { return v >= lo ? (v <= HP_SCALE_MAX ? v : HP_SCALE_MAX) : lo; }
 // The game's buttons, for showing each on the screen or not ([Touch] Show*: runtime/touch.cpp)
 enum { TB_ATTACKS, TB_DODGE, TB_GUARD, TB_SHEATHE, TB_PLUS, TB_MINUS, TB_DPAD, TB_L, TB_ZL, TB_ZR, TB_L3, TB_R3, TB_STICK,
        TB_RANGED, TB_FIRE, TB_SECOND, TB_AIM, TB_RSPECIAL, TB_AMMO, TB_ITEM_ARROWS, TB_MENU_ZL, TB_MENU_ZR, TB_COUNT };
