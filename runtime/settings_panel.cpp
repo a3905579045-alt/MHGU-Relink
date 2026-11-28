@@ -5261,7 +5261,9 @@ void settings_panel(bool *open) {
         if (bv_mode == 1 && !sized && !s.floating && vp->WorkSize.y >= base * scale * 50)
             bv_mode = 3, bv_stack = std::min(vp->WorkSize.y * .48f, base * scale * 34);
     }
-    if (sized) {
+    if (!sized && !s.floating && s.view == View::Cloud)  // (the cloud page has widgets, not rows: give it a body)
+        ImGui::SetNextWindowSize(ImVec2(width, std::max(base * scale * 30, vp->WorkSize.y * .82f)), ImGuiCond_Always);
+    else if (sized) {
         ImVec2 least(std::min(base * scale * 26, vp->WorkSize.x), std::min(base * scale * 14, vp->WorkSize.y));
         s.custom_size.x = std::clamp(s.custom_size.x, least.x, vp->WorkSize.x);
         s.custom_size.y = std::clamp(s.custom_size.y, least.y, vp->WorkSize.y);
@@ -5490,7 +5492,12 @@ void settings_panel(bool *open) {
         focus("move.accept");
     else
         navigate(s.dropdown.open ? options : rows, s.dropdown.open);
-    draw_rows(rows);
+#ifndef __ANDROID__
+    if (s.view == View::Cloud)
+        cloud_draw_contents();
+    else
+#endif
+        draw_rows(rows);
     float help_wrap = window->InnerRect.GetWidth() - 2 * ImGui::GetStyle().WindowPadding.x;
     std::string help;
     if (s.view == View::Main) {  // (the row moved to, or the one the mouse moved onto)
