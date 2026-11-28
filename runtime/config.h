@@ -210,12 +210,12 @@ typedef struct {
     int kbm_prompts;          // [Controls] KeyboardPrompts: the game's button glyphs show keys and mouse buttons (hle/prompts.c)
     int prompt_icons;         // [Controls] PromptIcons: 0 Switch, 1 Xbox, 2 PlayStation (in-game prompts, hle/prompts.c)
     int show_battery;         // [Performance] ShowBattery: BATTERY_*, the battery's charge beside the frame rate or alone
-    char save_location[256];  // [Application] SaveLocation (PC): the folder holding the save (save_0/), "" the default
+    char save_location[256];  // [Application] SaveLocation (PC): a folder holding save_0/, "" Saves/ in the user folder
     int backups_on;           // [Save Backups] Backups: a copy of the save at each save (services/fs.c)
     int save_backups;         // [Save Backups] BackupsKept: how many of those copies are kept, 1-100
     char backup_location[256]; // [Save Backups] BackupLocation (PC): the folder the backups go in, "" <save folder>/backups
-                              // (%APPDATA%\MHGURecomp\save, ~/.local/share/MHGURecomp/save: main.c)
-    char save_dir[256];       // [Android] SaveFolder: the folder holding the save (save_0/), "" the app's own (fs.c)
+                              // (%APPDATA%\Saves, ~/.local/share/Saves: save_layout.c)
+    char save_dir[256];       // [Android] SaveFolder: a folder holding save_0/, "" Saves/ in the files folder (save_layout.c)
     char game_dir[256];       // [Android] GameFolder: the folder holding exefs/ and romfs/, "" the app's own (main.c)
     // (MHGU_DUAL_SCREEN: MHXX's bottom screen on a second display; nvn/vulkan/bottom_hud.c, second_display*.c)
     int second_display;       // [Dual Screen] SecondDisplay: on when the device has a second display to show it on

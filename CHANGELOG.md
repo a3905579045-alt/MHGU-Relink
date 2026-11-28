@@ -2,6 +2,7 @@
 
 ## 未发布
 
+- **云存档与 Saves 目录**：存档默认迁到文件/用户目录下的 `Saves/system`（安卓为所选文件文件夹，PC 为 `%APPDATA%\Saves` 或 `~/.local/share/Saves`）；首次启动把旧的 `MHGURecomp/save/save_0`（PC 为 `save/save_0`）复制过去并保留原档。安卓设置 → 应用新增「云存档」：坚果云 WebDAV，测试连接、上传、列表、下载校验后下次启动恢复；PC 设置 → 应用新增同名窗口，使用 Rust HTTPS/WebDAV 客户端完成测试、列表、上传和下载。ZIP 只接受 5159100 字节且带 `74 ee b2 36` 标记的 `system`（兼容 `0100770008DD8000/` 布局），下载先写暂存文件，重启时才替换，并保留旧档。账号密码分别保存在 SharedPreferences / `cloud.ini`，不写入日志。
 - **Forge 插件自绘窗口点击修复**：插件调用 `forge_input_setMouseFree(true)` 后，运行时此前只在 Forge/设置菜单打开（`overlay_event` 的 `g_open`）时才把鼠标和键盘事件交给 ImGui，因此插件窗口虽然绘制出来、鼠标也释放了，却点不动；按 F1 或打开 Forge 面板后又能点。现在只要鼠标处于“插件自由”状态，事件同样投递给 ImGui，插件窗口可直接交互，关闭后恢复游戏输入。
 - **鼠标/触屏输入修复**：新增 `[Mouse] MouseInput`（设置 → 控制 → 键盘与鼠标，默认开启）。关闭后游戏完全不接收鼠标（不转镜头、不点击、不显示菜单指针），适合触摸屏把点按当作真实鼠标的设备（如 gamescope 下的 Steam Deck）。触摸屏点按（`SDL_TOUCH_MOUSEID`）不再持续按住按键，但仍可点击菜单、捕获鼠标并拖动镜头；菜单、聊天框或文本输入截获事件时，鼠标释放也会正常松开按键。控制命令新增 `touchbtn` / `btnstat`。
 - **安卓辅助功能焦点**：游戏画面与下屏 Presentation 不再进入辅助功能焦点，避免无障碍服务在整屏绘制绿色焦点框。

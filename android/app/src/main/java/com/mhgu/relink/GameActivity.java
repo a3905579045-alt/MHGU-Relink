@@ -41,7 +41,7 @@ import java.util.Arrays;
  * jugador elija en Opciones del menú (FilesFolderActivity: ajustes, partida, mods, trucos, capturas y log.txt):
  *   data/exefs, data/romfs  la copia propia del juego, si no se eligió otra carpeta (GameFolderActivity); no se mueve
  *   mods/, cheats/          como en PC
- *   mhgurecomp.ini, log.txt, cache/, MHGURecomp/save/
+ *   mhgurecomp.ini, log.txt, cache/, Saves/
  */
 public class GameActivity extends SDLActivity {
     private static final String TAG = "MHGU";
@@ -348,6 +348,12 @@ public class GameActivity extends SDLActivity {
         if (activity != null) activity.startActivity(new Intent(activity, SaveExportActivity.class).putExtra(EXTRA_LANGUAGE, language));
     }
 
+    /** Ajustes -> Nube: copias en JianguoYun (CloudActivity). */
+    public static void showCloud(int language) {
+        SDLActivity activity = mSingleton;
+        if (activity != null) activity.startActivity(new Intent(activity, CloudActivity.class).putExtra(EXTRA_LANGUAGE, language));
+    }
+
     /** Ajustes -> Compartir registro. */
     public static void showShareLog(int language) {
         SDLActivity activity = mSingleton;
@@ -450,7 +456,9 @@ public class GameActivity extends SDLActivity {
 
     /** Crea las carpetas del jugador y copia lo que el APK trae para ellas (la lista de pipelines). */
     private void prepareFiles() {
+        SaveLayout.prepare(this);  // (old MHGURecomp/save/save_0 -> Saves: before imports and the cloud journal)
         SaveImportActivity.applyPending(this);  // (before the game: Ajustes -> Importar partida)
+        CloudCore.applyPending(this);  // (a downloaded cloud save waits for the next start)
         File app = getExternalFilesDir(null);
         if (app == null) app = getFilesDir();
         new File(app, "data").mkdirs();  // (los archivos del juego: no se mueven con la carpeta de archivos)

@@ -151,7 +151,7 @@ FFMPEG_CONF += --enable-pic
 # (--exclude-libs: the static libraries linked in - SDL3, shaderc with glslang, FFmpeg - stay inside; only the runtime's
 # own functions are exported, for the game code library. A Vulkan layer or overlay with its own glslang or SDL then
 # doesn't bind to ours, as happened with ImGui: see IMGUIFLAGS.)
-LDFLAGS  := $(LINKER) -rdynamic -Wl,--exclude-libs,ALL $(SDL_LIBS) $(AV_LIBS) -lvulkan $(SHADERC_LIBS) $(abspath target/release/libmhgu_link_ffi.a) $(abspath target/release/libmhgu_crossplay.a) -lz -lpthread -ldl -lm -lrt
+LDFLAGS  := $(LINKER) -rdynamic -Wl,--exclude-libs,ALL $(SDL_LIBS) $(AV_LIBS) -lvulkan $(SHADERC_LIBS) $(abspath target/release/libmhgu_link_ffi.a) $(abspath target/release/libmhgu_crossplay.a) $(abspath target/release/libmhgu_cloud.a) -lz -lpthread -ldl -lm -lrt
 # The programs start with glibc GLIBC_MAX or later (Ubuntu 24.04, Linux Mint 22, Debian 13, SteamOS): calls to the
 # functions newer glibc versions gave a new symbol version go to the old one (runtime/platform/linux_glibc.c), and the
 # link checks that nothing newer is left.
@@ -195,7 +195,7 @@ SHADER_ID := $(shell cat $(SHADER_SRCS) | tr -d '\r' | sha256sum | cut -c1-16)
 # release built before its tag is made.
 VERSION ?= $(shell cat VERSION 2>/dev/null | tr -d '\r\n' | grep . || echo unknown)
 
-RT_OBJ   = $(patsubst runtime/%.c,$(O)/rt/%.o,$(RT_SRC)) $(RT_CXX) $(O)/rt/overlay.o $(O)/rt/settings_panel.o $(O)/rt/binding_view.o $(O)/rt/encyclopedia_ui.o $(IMGUI_OBJ) $(FONT_OBJ) \
+RT_OBJ   = $(patsubst runtime/%.c,$(O)/rt/%.o,$(RT_SRC)) $(RT_CXX) $(O)/rt/overlay.o $(O)/rt/settings_panel.o $(O)/rt/binding_view.o $(O)/rt/encyclopedia_ui.o $(O)/rt/cloud_ui.o $(IMGUI_OBJ) $(FONT_OBJ) \
            $(O)/updater/sha256.o $(ICON_RES)
 # (updater/sha256.c: runtime/net/ldn.c hashes the matchmaking key with it)
 # Dear ImGui with cimgui's C API (third_party/cimgui: Forge plugins' ImGui, runtime/forge_imgui.c, overlay.cpp)
@@ -212,6 +212,9 @@ IMGUIFLAGS := -O2 -g -fvisibility=hidden -DCIMGUI_NO_EXPORT -I$(IMGUI) -I$(IMGUI
 MHGU_LINK_INC := crates/mhgu-link-ffi/include
 MHGU_LINK_LIB := $(abspath target/release/libmhgu_link_ffi.a)
 MHGU_XP_LIB   := $(abspath target/release/libmhgu_crossplay.a)
+MHGU_CLOUD_LIB := $(abspath target/release/libmhgu_cloud.a)
+$(MHGU_CLOUD_LIB): Cargo.toml Cargo.lock $(wildcard crates/mhgu-cloud/src/*.rs)
+	cargo build --release -p mhgu-cloud
 # The UI font, built into the executable on desktop too (Android's CMake embeds the same file): Latin, CJK and the
 # controller icons, so a Windows machine without a CJK font does not crash in ImGui's font atlas.
 FONT_TTF := $(O)/font.ttf
@@ -370,6 +373,10 @@ $(O)/rt/encyclopedia_ui.o: runtime/encyclopedia_ui.cpp runtime/encyclopedia.h ru
 	@mkdir -p $(dir $@)
 	$(CXX) $(IMGUIFLAGS) -Wall -Iruntime -c $< -o $@
 
+$(O)/rt/cloud_ui.o: runtime/cloud_ui.cpp runtime/cloud_ui.h runtime/cloud.h runtime/config.h runtime/save_layout.h runtime/settings_locale.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(IMGUIFLAGS) -Wall -Iruntime -c $< -o $@
+
 $(O)/imgui/%.o: $(IMGUI)/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(IMGUIFLAGS) -w -c $< -o $@
@@ -393,7 +400,7 @@ $(FONT_TTF): native/fonts/JetBrainsMapleMono-Regular.ttf
 $(FONT_OBJ): $(FONT_TTF)
 	cd $(O) && $(LD) -r -b binary font.ttf -o font.o
 
-$(EXE): $(RT_OBJ) $(O)/rt/touch.o $(O)/rt/perfstats.o $(AV_DEPS) $(abspath target/release/libmhgu_link_ffi.a) $(abspath target/release/libmhgu_crossplay.a)
+$(EXE): $(RT_OBJ) $(O)/rt/touch.o $(O)/rt/perfstats.o $(AV_DEPS) $(abspath target/release/libmhgu_link_ffi.a) $(abspath target/release/libmhgu_crossplay.a) $(MHGU_CLOUD_LIB)
 	@mkdir -p $(dir $@)
 	$(CXX) -o $@ $^ $(LDFLAGS)
 	$(GLIBC_CHECK)
@@ -607,7 +614,7 @@ endif
 
 # Exercise real ImGui navigation without a game dump or graphics device.
 .PHONY: test-settings-panel
-test-settings-panel: $(O)/rt/settings_panel.o $(O)/rt/binding_view.o $(O)/rt/actions.o $(O)/rt/modorder.o $(O)/rt/arcmerge.o $(O)/rt/config.o $(O)/rt/config_store.o $(O)/imgui/imgui/imgui.o $(O)/imgui/imgui/imgui_draw.o $(O)/imgui/imgui/imgui_tables.o $(O)/imgui/imgui/imgui_widgets.o $(LIB_STAMPS)
+test-settings-panel: $(O)/rt/settings_panel.o $(O)/rt/binding_view.o $(O)/rt/actions.o $(O)/rt/modorder.o $(O)/rt/arcmerge.o $(O)/rt/config.o $(O)/rt/config_store.o $(O)/imgui/imgui/imgui.o $(O)/imgui/imgui/imgui_draw.o $(O)/imgui/imgui/imgui_tables.o $(O)/imgui/imgui/imgui_widgets.o $(MHGU_CLOUD_LIB) $(LIB_STAMPS)
 	@mkdir -p $(O)/settings-test
 	$(CXX) $(IMGUIFLAGS) -Iruntime tests/test_settings_panel.cpp $(filter %.o,$^) $(SDL_LIBS) -o $(O)/settings-test/test-settings-panel$(if $(filter windows,$(PLATFORM)),.exe)
 	$(SDL_RUN)$(O)/settings-test/test-settings-panel$(if $(filter windows,$(PLATFORM)),.exe)

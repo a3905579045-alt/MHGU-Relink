@@ -21,6 +21,7 @@
 #include "perfstats.h"
 #include "kernel.h"
 #include "rt.h"
+#include "save_layout.h"
 #ifdef MHGU_DUAL_SCREEN
 #include "nvn/vulkan/second_display.h"
 #endif
@@ -119,6 +120,7 @@ void ui_request_game_folder(void) { SDL_SetAtomicInt(&requested_action, 4); }
 void ui_request_save_import(void) { SDL_SetAtomicInt(&requested_action, 5); }
 void ui_request_share_log(void) { SDL_SetAtomicInt(&requested_action, 6); }
 void ui_request_save_export(void) { SDL_SetAtomicInt(&requested_action, 7); }
+void ui_request_cloud(void) { SDL_SetAtomicInt(&requested_action, 17); }
 void ui_request_gpu_driver(void) { SDL_SetAtomicInt(&requested_action, 8); }
 void ui_request_import(int kind) { SDL_SetAtomicInt(&requested_action, 9 + kind); }  // (0 cheats, 1 a mod, 2 DLC, 3 the files folder, 4 the app's folder again)
 static bool activity_call_language(const char *method) {
@@ -520,13 +522,15 @@ void ui_init(void) {
         SDL_GetCurrentVideoDriver());
 #endif
     config_load();
+    bool custom_save = false;
 #ifdef __ANDROID__
-    if (g_config.save_dir[0]) g_save_dir = g_config.save_dir;  // ([Android] SaveFolder: MHGU_SAVE_DIR still wins, fs.c)
+    if (g_config.save_dir[0]) g_save_dir = g_config.save_dir, custom_save = true;  // ([Android] SaveFolder: MHGU_SAVE_DIR still wins, fs.c)
 #else
     if (g_config.save_location[0]) {  // ([Application] SaveLocation: MHGU_SAVE_DIR still wins, fs.c)
         static char save[1100];
         if (plat_use_folder(g_config.save_location, save, sizeof save)) {
             g_save_dir = save;
+            custom_save = true;
             LOG("[ui] save folder (SaveLocation): %s\n", save);
         } else
             LOG("[ui] SaveLocation \"%s\" can't be used (made or opened): the save stays in %s\n", g_config.save_location,
@@ -542,6 +546,8 @@ void ui_init(void) {
                 g_config.backup_location);
     }
 #endif
+    save_layout_init(g_save_dir, custom_save);
+    save_layout_apply_cloud();
     // Initial background input policy. SDL documents this hint as changeable at runtime.
     // Subsequent saved changes are consumed by the host thread in ui_run().
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, g_config.background_input ? "1" : "0");
@@ -675,6 +681,7 @@ int ui_run(void) {
         if (action == 5) activity_call_language("showSaveImport");
         if (action == 6) activity_call_language("showShareLog");
         if (action == 7) activity_call_language("showSaveExport");
+        if (action == 17) activity_call_language("showCloud");
         if (action == 8) activity_call_language("showDrivers");
         if (action == 9) activity_call_language("importCheats");
         if (action == 10) activity_call_language("importMod");

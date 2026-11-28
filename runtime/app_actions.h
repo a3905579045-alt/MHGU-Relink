@@ -13,6 +13,7 @@ void ui_request_changelog(void);
 void ui_request_game_folder(void);
 void ui_request_save_import(void);
 void ui_request_save_export(void);
+void ui_request_cloud(void);
 void ui_request_gpu_driver(void);
 void ui_request_import(int kind);  // the import screen (ImportActivity): 0 cheats, 1 a mod, 2 DLC
 bool vk_gpu_adreno(void);          // (nvn/vulkan/device.c)

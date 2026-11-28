@@ -126,6 +126,12 @@
             android:screenOrientation="sensorLandscape"
             android:exported="false" />
 
+        <!-- Nube: MHGU CLOUD (copias en Jianguo Yun, CloudActivity) -->
+        <activity android:name=".CloudActivity"
+            android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+            android:screenOrientation="sensorLandscape"
+            android:exported="false" />
+
         <activity android:name=".LicensesActivity"
             android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
             android:screenOrientation="sensorLandscape"

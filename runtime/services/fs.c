@@ -13,6 +13,7 @@
 #include "../ipc.h"
 #include "../mods.h"
 #include "../romfs.h"
+#include "../save_layout.h"
 #include "dlc.h"
 
 #define FS_PATH_NOT_FOUND MAKE_RESULT(2, 1)
@@ -630,7 +631,7 @@ static void filesystem_close(Service *s) {
 static Service *open_host_fs(const char *sub, bool journal) {
     HostFs *fs = calloc(1, sizeof *fs);
     if (getenv("MHGU_SAVE_DIR")) g_save_dir = getenv("MHGU_SAVE_DIR");
-    snprintf(fs->root, sizeof fs->root, "%s/%s", g_save_dir, sub);
+    save_layout_slot(sub, fs->root, sizeof fs->root);
     mkdirs(fs->root);
     fs->journal = journal;
     if (journal) fs_recover(fs->root);

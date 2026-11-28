@@ -69,7 +69,7 @@ public class SaveImportActivity extends Activity {
     static void applyPending(Context c) {
         File pending = new File(importDir(c), "system");
         if (!pending.exists()) return;
-        File saves = new File(home(c), "MHGURecomp/save/save_0");
+        File saves = SaveLayout.slot(c);
         File[] now = {new File(saves, "system_backup"), new File(saves, "system")};
         try {
             if (!saves.isDirectory() && !saves.mkdirs()) throw new IOException("no save folder");

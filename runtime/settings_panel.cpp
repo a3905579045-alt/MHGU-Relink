@@ -1,6 +1,7 @@
 #include "settings_panel.h"
 #include "app_links.h"
 #include "encyclopedia.h"
+#include "cloud_ui.h"
 #include "actions.h"
 #include "android_files.h"
 #include "binding_view.h"
@@ -3161,12 +3162,16 @@ void save_data_rows(std::vector<Row> &r) {
     r.back().help = tr("Opens your system's folder picker to choose the save folder.");
     action(r, "save.location.reset", tr("Use the default folder"), []() { s.draft.save_location[0] = 0; },
            *c.save_location != 0);
-    r.back().help = tr("Keeps the save in the default folder again (%APPDATA%\\MHGURecomp\\save on Windows, ~/.local/share/MHGURecomp/save on Linux) after Save and a restart. The save in the other folder is left where it is.");
+    r.back().help = tr("Keeps the save in the default folder again (%APPDATA%\\Saves on Windows, ~/.local/share/Saves on Linux) after Save and a restart. The save in the other folder is left where it is.");
+    action(r, "cloud", tr("Cloud saves"), []() { cloud_show(); });
+    r.back().help = tr("Backs up your save to JianguoYun (WebDAV) and downloads backups from it. The save is checked before it is written; a restart applies it.");
 #else
     action(r, "save.import", tr("Import save"), []() { ui_request_save_import(); });
     r.back().help = tr("Brings your save from an emulator or another device. It replaces the characters on this device, and the current save is kept in a copy.");
     action(r, "save.export", tr("Export save"), []() { ui_request_save_export(); });
     r.back().help = tr("Copies your save to a folder you choose, to take it to an emulator or another device.");
+    action(r, "cloud", tr("Cloud saves"), []() { ui_request_cloud(); });
+    r.back().help = tr("Backs up your save to JianguoYun (WebDAV) and downloads backups from it. The save is checked before it is written; a restart applies it.");
 #endif
     add_bool(r, "backups", "Save backups", &c.backups_on, ini("Backups"));
     r.back().help = tr("Each time the game saves, a copy of save_0's files goes in a folder named after the date and time. To restore one, close the game and copy its files into save_0. Off: no backups (those made stay).");

@@ -47,6 +47,9 @@ packaging/*/*.pkg.tar.zst
 /cheats/
 /dlc/
 /save/
+/Saves/
+/cloud.ini
+/cloud.ini.tmp
 /update/
 /engine_modules/
 /shots/

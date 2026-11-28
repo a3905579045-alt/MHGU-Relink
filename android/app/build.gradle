@@ -53,6 +53,7 @@ android {
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
+        encoding 'UTF-8'  // (CloudActivity/WebDavClient have Chinese and Spanish literals)
     }
     lint {
         abortOnError = false
@@ -63,4 +64,10 @@ android {
 dependencies {
     implementation 'com.github.junrar:junrar:8.1.2'
     runtimeOnly 'org.slf4j:slf4j-nop:2.0.17'
+    // MHGU CLOUD (CloudActivity + io.github.mhsave): OkHttp 4.12 and the Kotlin runtime it needs.
+    // The jars are checked in under app/libs, like the reference app, so the build does not fetch them.
+    implementation files('libs/okhttp-4.12.0.jar', 'libs/okio-jvm-3.6.0.jar',
+            'libs/kotlin-stdlib-1.9.10.jar', 'libs/kotlin-stdlib-jdk7-1.9.10.jar',
+            'libs/kotlin-stdlib-jdk8-1.9.10.jar', 'libs/annotations-13.0.jar')
+    testImplementation 'junit:junit:4.13.2'
 }
