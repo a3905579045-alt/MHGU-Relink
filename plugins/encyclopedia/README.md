@@ -4,13 +4,18 @@ A standalone Forge plugin that draws the MHGU encyclopedia in its own ImGui
 window. It does not hook the game, read `mhgurecomp.ini`, or call game code.
 The data is embedded in the NRO.
 
-## Install
+## Install (as a mod)
 
-Copy the built NRO to the game/mod RomFS:
+This is a Forge mod, not a game-file replacement. Extract/copy the folder into
+the game's `mods/` directory:
 
 ```
-romfs/nativeNX/plugins/encyclopedia.nro
+mods/MHGU Encyclopedia/romfs/nativeNX/plugins/encyclopedia.nro
 ```
+
+The included zip is already laid out this way; alternatively import the zip
+through the mods menu. **Do not** copy the NRO into the game's own
+`romfs/nativeNX/plugins/` directory.
 
 Forge must be enabled for the game. Press **F8** to open or close the window;
 **Esc** closes it too. The window can also be closed with its title-bar button.

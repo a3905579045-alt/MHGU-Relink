@@ -82,4 +82,4 @@ LIBGCC_DIR=$(dirname -- "$LIBGCC")
 python3 "$HERE/elf_to_nro.py" "$OUT/$TARGET.elf" "$OUT/$TARGET.nro"
 
 echo "built $OUT/$TARGET.nro"
-echo "install as romfs/nativeNX/plugins/$TARGET.nro"
+echo "install as mods/MHGU Encyclopedia/romfs/nativeNX/plugins/$TARGET.nro"
