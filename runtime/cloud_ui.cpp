@@ -30,7 +30,8 @@
 static std::atomic<bool> g_busy{false};
 static std::mutex g_lock;
 static std::string g_status;
-static std::vector<CloudItem> g_items;
+struct UiItem { CloudItem item; bool xx; };
+static std::vector<UiItem> g_items;
 
 static char g_email[128], g_password[128];
 
@@ -99,14 +100,19 @@ static void start_list(void) {
     save_ini();
     std::string user = g_email, pass = g_password;
     std::thread([user, pass]() {
-        CloudItem items[200];
-        int count = 0;
-        char why[512] = "";
-        int r = cloud_list(user.c_str(), pass.c_str(), "MHGU", items, 200, &count, why, sizeof why);
+        CloudItem gu[200], xx[200];
+        int ngu = 0, nxx = 0;
+        char why_gu[512] = "", why_xx[512] = "";
+        int rgu = cloud_list(user.c_str(), pass.c_str(), "MHGU", gu, 200, &ngu, why_gu, sizeof why_gu);
+        int rxx = cloud_list(user.c_str(), pass.c_str(), "MHXX", xx, 200, &nxx, why_xx, sizeof why_xx);
         {
             std::lock_guard<std::mutex> l(g_lock);
-            g_items.assign(items, items + (r == 0 && count > 0 ? count : 0));
-            g_status = r == 0 ? (count ? T("Cloud saves loaded.") : T("No cloud saves yet.")) : (why[0] ? why : T("Could not list the cloud folder."));
+            g_items.clear();
+            if (rgu == 0) for (int i = 0; i < ngu; i++) g_items.push_back({gu[i], false});
+            if (rxx == 0) for (int i = 0; i < nxx; i++) g_items.push_back({xx[i], true});
+            int total = (int)g_items.size();
+            if (rgu != 0 && rxx != 0) g_status = why_gu[0] ? why_gu : (why_xx[0] ? why_xx : T("Could not list the cloud folders."));
+            else g_status = total ? T("Cloud saves loaded.") : T("No cloud saves yet.");
         }
         g_busy = false;
     }).detach();
@@ -134,18 +140,20 @@ static void start_upload(void) {
     }).detach();
 }
 
-static void start_download(const std::string &name) {
+static void start_download(const std::string &name, bool xx) {
     if (g_busy.exchange(true)) return;
     save_ini();
-    std::string user = g_email, pass = g_password;
+    std::string user = g_email, pass = g_password, live = save_file();
     char slot[1200];
     save_layout_slot("save_0", slot, sizeof slot);
     mkdirs(slot);
     std::string pending = std::string(slot) + "/.cloud-pending";
-    std::thread([user, pass, name, pending]() {
+    std::thread([user, pass, name, pending, live, xx]() {
         char why[512] = "";
-        int r = cloud_download(user.c_str(), pass.c_str(), "MHGU", name.c_str(), pending.c_str(), "", why, sizeof why);
-        set_status(r == 0 ? T("Downloaded and verified. Restart the game to apply it (Settings > Restart).")
+        int r = cloud_download(user.c_str(), pass.c_str(), xx ? "MHXX" : "MHGU", name.c_str(), pending.c_str(),
+                               xx ? live.c_str() : "", why, sizeof why);
+        set_status(r == 0 ? T(xx ? "Downloaded and converted from MHXX. Restart the game to apply it (Settings > Restart)."
+                                : "Downloaded and verified. Restart the game to apply it (Settings > Restart).")
                           : (why[0] ? why : T("Download failed.")));
         g_busy = false;
     }).detach();
@@ -157,7 +165,7 @@ void cloud_prepare(void) { load_ini(); }
 void cloud_draw_contents(void) {
     ImGui::TextWrapped("%s", T("JianguoYun WebDAV. Use an application password, not your account password. The save is checked before it is written; a downloaded restore is applied at the next start."));
     ImGui::Separator();
-    ImGui::TextUnformatted(T("Cloud folder: /MH存档/MHGU (fixed)"));
+    ImGui::TextUnformatted(T("Uploads go to /MH存档/MHGU. MHXX saves from the 3DS app are listed too and converted when downloaded."));
     ImGui::SetNextItemWidth(-1);
     ImGui::InputTextWithHint("##email", T("JianguoYun email"), g_email, sizeof g_email);
     ImGui::SetNextItemWidth(-1);
@@ -171,7 +179,7 @@ void cloud_draw_contents(void) {
     if (g_busy) ImGui::SameLine(), ImGui::TextUnformatted(T("Working..."));
     ImGui::Separator();
 
-    std::vector<CloudItem> items;
+    std::vector<UiItem> items;
     std::string status;
     {
         std::lock_guard<std::mutex> l(g_lock);
@@ -193,14 +201,15 @@ void cloud_draw_contents(void) {
             for (int i = 0; i < (int)items.size(); i++) {
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
-                ImGui::TextUnformatted(items[i].name);
+                if (items[i].xx) ImGui::TextUnformatted(("MHXX (3DS) · " + std::string(items[i].item.name)).c_str());
+                else ImGui::TextUnformatted(items[i].item.name);
                 ImGui::TableNextColumn();
-                ImGui::TextUnformatted(items[i].modified);
+                ImGui::TextUnformatted(items[i].item.modified);
                 ImGui::TableNextColumn();
-                ImGui::Text("%.1f KB", items[i].size / 1024.0);
+                ImGui::Text("%.1f KB", items[i].item.size / 1024.0);
                 ImGui::TableNextColumn();
                 if (ImGui::Button((std::string(T("Download")) + "##" + std::to_string(i)).c_str()) && !g_busy)
-                    start_download(items[i].name);
+                    start_download(items[i].item.name, items[i].xx);
             }
             ImGui::EndTable();
         }

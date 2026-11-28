@@ -42,8 +42,10 @@ import io.github.mhsave.WebDavClient;
 /**
  * Ajustes -> Nube: JianguoYun (坚果云) cloud saves.
  *
- * <p>The server is fixed to {@code https://dav.jianguoyun.com/dav/} and the saves live under
- * {@code /MH存档/MHGU}. Credentials are kept in SharedPreferences and are never logged.</p>
+ * <p>The server is fixed to {@code https://dav.jianguoyun.com/dav/}. Uploads go to
+ * {@code /MH存档/MHGU}; the list also shows {@code /MH存档/MHXX} files uploaded by the original 3DS
+ * app, and those are converted to MHGU when downloaded. Credentials are kept in SharedPreferences
+ * and are never logged.</p>
  *
  * <p>A download is only staged ({@code MHGUCloud/pending}); the live save is never written here.
  * A restart applies it on the next start, exactly like an imported save.</p>
@@ -66,7 +68,12 @@ public class CloudActivity extends Activity {
     }
 
     private boolean es, zh, busy;
-    private String folder = CloudCore.FOLDER_MHGU;
+
+    private static final class Entry {
+        final WebDavClient.Item item;
+        final String folder;
+        Entry(WebDavClient.Item item, String folder) { this.item = item; this.folder = folder; }
+    }
 
     private EditText userField, passwordField;
     private CheckBox reveal;
@@ -163,11 +170,11 @@ public class CloudActivity extends Activity {
         page.addView(title);
 
         TextView intro = text(t(
-                "JianguoYun WebDAV, fixed server dav.jianguoyun.com. The cloud folder is fixed to /MH存档/MHGU. "
+                "JianguoYun WebDAV, fixed server dav.jianguoyun.com. Uploads go to /MH存档/MHGU; MHXX saves from the 3DS app are listed and converted when downloaded. "
                         + "Uploads never overwrite: every save gets a new name.",
-                "JianguoYun WebDAV, servidor fijo dav.jianguoyun.com. La carpeta en la nube es fija: /MH存档/MHGU. "
+                "JianguoYun WebDAV, servidor fijo dav.jianguoyun.com. Se sube a /MH存档/MHGU; las partidas MHXX de la app 3DS aparecen y se convierten al descargarlas. "
                         + "Subir nunca sobrescribe: cada partida recibe un nombre nuevo.",
-                "坚果云 WebDAV，服务器固定为 dav.jianguoyun.com。云端目录固定为 /MH存档/MHGU。"
+                "坚果云 WebDAV，服务器固定为 dav.jianguoyun.com。上传到 /MH存档/MHGU；3DS 应用上传的 MHXX 存档也会列出，下载时自动转换。"
                         + "上传不会覆盖：每次都会生成新文件名。"), 13, CREAM, false);
         intro.setGravity(Gravity.CENTER);
         intro.setPadding(0, dp(2), 0, dp(6));
@@ -286,7 +293,6 @@ public class CloudActivity extends Activity {
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         userField.setText(prefs.getString(PREF_USER, ""));
         passwordField.setText(prefs.getString(PREF_PASSWORD, ""));
-        folder = CloudCore.FOLDER_MHGU;
     }
 
     private void persist() {
@@ -408,23 +414,29 @@ public class CloudActivity extends Activity {
     private void refresh() {
         if (!requireUser()) return;
         final WebDavClient client = client();
-        start(t("Reading the cloud list…", "Leyendo la lista...", "正在读取云端列表…"),
-                () -> client.list(CloudCore.FOLDER_MHGU), items -> {
-                    showList(items);
-                    return items.isEmpty()
-                            ? t("No saves in /MH存档/" + "MHGU" + " yet.",
-                                    "Aún no hay partidas en /MH存档/" + "MHGU" + ".",
-                                    "/MH存档/MHGU 里还没有存档。")
-                            : t(items.size() + " save(s).", items.size() + " partida(s).",
-                                    "共 " + items.size() + " 个存档。");
-                });
+        start(t("Reading the cloud list…", "Leyendo la lista...", "正在读取云端列表…"), () -> {
+            List<Entry> all = new ArrayList<>();
+            for (WebDavClient.Item item : client.list(CloudCore.FOLDER_MHGU))
+                all.add(new Entry(item, CloudCore.FOLDER_MHGU));
+            for (WebDavClient.Item item : client.list(CloudCore.FOLDER_MHXX))
+                all.add(new Entry(item, CloudCore.FOLDER_MHXX));
+            all.sort((a, b) -> Long.compare(b.item.modifiedAt, a.item.modifiedAt));
+            return all;
+        }, entries -> {
+            showList(entries);
+            return entries.isEmpty()
+                    ? t("No cloud saves yet.", "Todavía no hay partidas en la nube.", "云端还没有存档。")
+                    : t(entries.size() + " save(s).", entries.size() + " partida(s).",
+                            "共 " + entries.size() + " 个存档。");
+        });
     }
 
-    private void download(WebDavClient.Item item) {
+    private void download(Entry entry) {
         if (busy || !requireUser()) return;
         final WebDavClient client = client();
+        final WebDavClient.Item item = entry.item;
         start(t("Downloading and checking…", "Descargando y revisando...", "正在下载并校验…"), () ->
-                CloudCore.download(FilesFolder.get(this), SaveLayout.slot(this), CloudCore.FOLDER_MHGU, item.name, client), file ->
+                CloudCore.download(FilesFolder.get(this), SaveLayout.slot(this), entry.folder, item.name, client), file ->
                 t("Downloaded and staged: " + item.name + ". The current save is unchanged. "
                                 + "Press Restart and restore to apply it.",
                         "Descargado y preparado: " + item.name + ". La partida actual no cambió. "
@@ -433,15 +445,16 @@ public class CloudActivity extends Activity {
                                 + "请按“重启并恢复”来应用。"));
     }
 
-    private void showList(List<WebDavClient.Item> items) {
+    private void showList(List<Entry> entries) {
         listBox.removeAllViews();
-        if (items.isEmpty()) {
+        if (entries.isEmpty()) {
             TextView empty = text(t("Nothing here yet.", "Todavía no hay nada.", "这里还没有存档。"), 13, CREAM, false);
             empty.setPadding(dp(4), dp(4), dp(4), dp(4));
             listBox.addView(empty);
             return;
         }
-        for (WebDavClient.Item item : items) {
+        for (Entry entry : entries) {
+            WebDavClient.Item item = entry.item;
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
@@ -450,7 +463,8 @@ public class CloudActivity extends Activity {
 
             LinearLayout labels = new LinearLayout(this);
             labels.setOrientation(LinearLayout.VERTICAL);
-            TextView name = text(item.name, 14, CREAM, true);
+            TextView name = text((CloudCore.FOLDER_MHXX.equals(entry.folder) ? "[3DS] " : "") + item.name,
+                    14, CREAM, true);
             name.setSingleLine(true);
             name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
             labels.addView(name);
@@ -461,7 +475,7 @@ public class CloudActivity extends Activity {
 
             Button download = button(t("Download", "Descargar", "下载"), false);
             fixedButtons.remove(download);  // (rebuilt with the list; the busy flag guards clicks)
-            download.setOnClickListener(v -> download(item));
+            download.setOnClickListener(v -> download(entry));
             LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(dp(120), dp(42));
             size.setMargins(dp(8), 0, 0, 0);
             row.addView(download, size);
