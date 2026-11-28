@@ -224,6 +224,7 @@ void overlay_menu_chord(void) {
 // A finger as the menus' mouse: SDL's own mouse events made from a touch, or runtime/touch.cpp's (to_menu), which it
 // makes by hand and gives no time
 static bool finger_mouse(SDL_MouseID which, Uint64 timestamp) { return which == SDL_TOUCH_MOUSEID || !timestamp; }
+extern "C" bool host_input_mouse_free(void);  // (runtime/host_input.c: a mod's own pointer is free)
 bool overlay_event(const SDL_Event *e) {
     if (!g_enabled) return false;
     if (e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat && settings_panel_key((int)e->key.scancode)) return true;
@@ -239,7 +240,9 @@ bool overlay_event(const SDL_Event *e) {
         set_open(!g_forge_open);
         return true;
     }
-    if (!g_open) return false;
+    // A plugin that asked for the mouse (forge_input_setMouseFree) draws its own ImGui window outside the menu:
+    // route the pointer and keyboard to ImGui then too, or its window is visible but cannot be clicked.
+    if (!g_open && !host_input_mouse_free()) return false;
     SDL_Window *w = ui_window();
     float density = w ? SDL_GetWindowPixelDensity(w) : 1.0f;  // (ImGui works in the image's pixels)
     Ev v = {};
