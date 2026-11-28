@@ -1,19 +1,23 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later. MHGU Relink cloud saves. */
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 MHGU-Relink contributors
 package com.mhgu.relink;
 
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Process;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
-import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
@@ -24,78 +28,68 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.io.File;
+import java.io.InputStream;
 import java.text.SimpleDateFormat;
-import java.util.Arrays;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicReference;
 
-import io.github.mhsave.SaveArchive;
-import io.github.mhsave.SaveConverter;
 import io.github.mhsave.WebDavClient;
-import io.github.mhsave.ZipExporter;
 
 /**
- * Ajustes -> Nube: copies the MHGU save to Jianguo Yun (Nutstore) and brings a cloud copy back.
- * The screen never replaces the live save: a downloaded ZIP is checked here, staged under
- * {@code MHGUCloud/pending}, and applied by {@link CloudCore#applyPending(android.content.Context)}
- * the next time the app starts. Credentials live only in SharedPreferences ("mhgu_cloud"); the password is
- * never logged and is shown masked unless the player asks to see it.
+ * Ajustes -> Nube: JianguoYun (坚果云) cloud saves.
+ *
+ * <p>The server is fixed to {@code https://dav.jianguoyun.com/dav/} and the saves live under
+ * {@code /MH存档/MHGU} or {@code /MH存档/MHXX}. Credentials are kept in SharedPreferences and are
+ * never logged. An MHXX upload converts the current MHGU save with a 3DS template chosen once by
+ * the player; an MHXX download converts the 3DS save back with the current MHGU save.</p>
+ *
+ * <p>A download is only staged ({@code MHGUCloud/pending}); the live save is never written here.
+ * A restart applies it on the next start, exactly like an imported save.</p>
  */
 public class CloudActivity extends Activity {
-    private static final String PREFS = "mhgu_cloud";
-    private static final String PREF_EMAIL = "email", PREF_PASSWORD = "password";
-    private static final int WINE = Color.rgb(38, 18, 14), PANEL = Color.rgb(26, 12, 9);
-    private static final int CREAM = Color.rgb(240, 228, 200), GOLD = Color.rgb(226, 182, 92);
-    private static final int BRONZE = Color.rgb(62, 38, 22), EDGE = Color.rgb(196, 150, 70);
-    private static final int ALERT = Color.rgb(255, 150, 120), DIM = Color.rgb(190, 178, 155);
+    private static final String PREFS = "mhgu-cloud";
+    private static final String PREF_USER = "user";
+    private static final String PREF_PASSWORD = "password";
+    private static final String PREF_FOLDER = "folder";
+    private static final int PICK_TEMPLATE = 71;
 
-    private boolean es, zh, busy, restarting;
-    private SharedPreferences prefs;
-    private EditText email, password;
+    private static final int WINE = Color.rgb(38, 18, 14), PANEL = Color.rgb(26, 12, 9), CREAM = Color.rgb(240, 228, 200);
+    private static final int GOLD = Color.rgb(226, 182, 92), BRONZE = Color.rgb(62, 38, 22), EDGE = Color.rgb(196, 150, 70);
+    private static final int ALERT = Color.rgb(255, 150, 120);
+
+    private interface Work<T> {
+        T run() throws Exception;
+    }
+
+    private interface Done<T> {
+        String done(T value) throws Exception;
+    }
+
+    private boolean es, zh, busy;
+    private String folder = CloudCore.FOLDER_MHGU;
+
+    private EditText userField, passwordField;
     private CheckBox reveal;
-    private TextView status, listTitle;
-    private ScrollView scroll;
-    private LinearLayout listBox, restoreBox, restartBox;
-    private Button testButton, uploadButton, refreshButton;
-    private byte[] downloaded;
-    private String downloadedName;
+    private Button folderGu, folderXx, testButton, uploadButton, refreshButton, templateButton, restartButton, backButton;
+    private TextView status, listStatus;
+    private LinearLayout listBox;
+    private final List<Button> fixedButtons = new ArrayList<>();
+    private ExecutorService worker;
 
-    private final ExecutorService executor = Executors.newSingleThreadExecutor();
-    private final Handler ui = new Handler(Looper.getMainLooper());
+    // ---- language
 
-    private interface Work {
-        void run() throws Exception;
+    private String t(String en, String esText, String zhText) {
+        return zh ? zhText : es ? esText : en;
     }
 
-    @Override
-    protected void onCreate(Bundle state) {
-        super.onCreate(state);
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        getWindow().setBackgroundDrawableResource(android.R.color.black);
-        int language = RecompLanguage.from(this);
-        es = language == 1;
-        zh = language == 2;
-        prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-        build();
-        if (CloudCore.hasPending(FilesFolder.get(this))) {
-            say(t("A restore is waiting. Restart the app to apply it.", "Hay una restauración pendiente. Reinicia la app para aplicarla.",
-                    "有一份待恢复的存档，请重启应用以应用它。"), false);
-            showRestart(null);
-        }
-    }
+    // ---- screen construction
 
-    // ---- screen -------------------------------------------------------------------------------------------
-
-    private int dp(int v) {
-        return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics());
-    }
-
-    private String t(String en, String spanish, String chinese) {
-        return zh ? chinese : es ? spanish : en;
+    private int dp(int value) {
+        return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, getResources().getDisplayMetrics());
     }
 
     private TextView text(String value, int size, int color, boolean bold) {
@@ -115,335 +109,246 @@ public class CloudActivity extends Activity {
         return drawable;
     }
 
-    private Button action(String label) {
+    private Button button(String label, boolean strong) {
         Button button = new Button(this);
         button.setText(label);
         button.setAllCaps(false);
-        button.setTextColor(GOLD);
+        button.setTextColor(strong ? GOLD : CREAM);
         button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        button.setTypeface(Typeface.DEFAULT_BOLD);
+        if (strong) button.setTypeface(Typeface.DEFAULT_BOLD);
         button.setBackground(plate(BRONZE));
+        button.setPadding(dp(14), 0, dp(14), 0);
+        fixedButtons.add(button);
         return button;
     }
 
-    private EditText field(String hint, int type) {
-        EditText edit = new EditText(this);
-        edit.setHint(hint);
-        edit.setHintTextColor(DIM);
-        edit.setSingleLine(true);
-        edit.setTextColor(CREAM);
-        edit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        edit.setInputType(type);
-        edit.setBackground(plate(PANEL));
-        edit.setPadding(dp(10), dp(6), dp(10), dp(6));
-        return edit;
+    private EditText field(String hint) {
+        EditText field = new EditText(this);
+        field.setHint(hint);
+        field.setHintTextColor(Color.rgb(180, 158, 126));
+        field.setTextColor(CREAM);
+        field.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        field.setSingleLine(true);
+        field.setBackground(plate(PANEL));
+        field.setPadding(dp(10), dp(2), dp(10), dp(2));
+        return field;
     }
 
-    private void addButton(LinearLayout parent, Button button) {
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        params.setMargins(0, dp(6), 0, 0);
-        parent.addView(button, params);
+    private LinearLayout actionRow() {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER);
+        row.setPadding(0, dp(4), 0, 0);
+        return row;
     }
 
-    private void build() {
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(20), dp(12), dp(20), dp(10));
-        root.setBackground(plate(WINE));
+    private void addAction(LinearLayout row, Button button, int widthDp) {
+        LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(widthDp > 0 ? dp(widthDp)
+                : LinearLayout.LayoutParams.WRAP_CONTENT, dp(44));
+        size.setMargins(dp(4), 0, dp(4), 0);
+        row.addView(button, size);
+    }
 
-        TextView title = text("MHGU CLOUD", 20, GOLD, true);
+    @Override
+    protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        int language = RecompLanguage.from(this);
+        es = language == 1;
+        zh = language == 2;
+        worker = Executors.newSingleThreadExecutor();
+
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setPadding(dp(28), dp(8), dp(28), dp(10));
+
+        TextView title = text(t("CLOUD SAVES", "NUBE", "云存档"), 20, GOLD, true);
         title.setGravity(Gravity.CENTER);
-        root.addView(title);
-        TextView folder = text(t("Jianguo Yun · /MH存档/MHGU", "Jianguo Yun · /MH存档/MHGU", "坚果云 · /MH存档/MHGU"),
-                12, DIM, false);
-        folder.setGravity(Gravity.CENTER);
-        root.addView(folder);
-        status = text("", 14, GOLD, true);
-        status.setPadding(0, dp(6), 0, dp(6));
-        root.addView(status);
+        page.addView(title);
 
-        scroll = new ScrollView(this);
-        LinearLayout content = new LinearLayout(this);
-        content.setOrientation(LinearLayout.VERTICAL);
-        scroll.addView(content);
+        TextView intro = text(t(
+                "JianguoYun WebDAV, fixed server dav.jianguoyun.com. Files live in /MH存档/MHGU or /MH存档/MHXX. "
+                        + "Uploads never overwrite: every save gets a new name.",
+                "JianguoYun WebDAV, servidor fijo dav.jianguoyun.com. Los archivos están en /MH存档/MHGU o /MH存档/MHXX. "
+                        + "Subir nunca sobrescribe: cada partida recibe un nombre nuevo.",
+                "坚果云 WebDAV，服务器固定为 dav.jianguoyun.com。文件位于 /MH存档/MHGU 或 /MH存档/MHXX。"
+                        + "上传不会覆盖：每次都会生成新文件名。"), 13, CREAM, false);
+        intro.setGravity(Gravity.CENTER);
+        intro.setPadding(0, dp(2), 0, dp(6));
+        intro.setLineSpacing(dp(1), 1);
+        page.addView(intro);
 
-        content.addView(text(t("Email", "Correo", "邮箱"), 13, CREAM, true));
-        email = field(t("name@example.com", "nombre@ejemplo.com", "name@example.com"),
-                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
-        email.setText(prefs.getString(PREF_EMAIL, ""));
-        content.addView(email);
+        // ---- account
+        LinearLayout account = new LinearLayout(this);
+        account.setOrientation(LinearLayout.VERTICAL);
+        account.setBackground(plate(PANEL));
+        account.setPadding(dp(12), dp(8), dp(12), dp(8));
 
-        content.addView(text(t("App password", "Contraseña de aplicación", "应用密码"), 13, CREAM, true));
-        password = field(t("Jianguo Yun app password", "Contraseña de aplicación de Jianguo Yun", "坚果云应用密码"),
-                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        password.setText(prefs.getString(PREF_PASSWORD, ""));
-        content.addView(password);
+        account.addView(text(t("ACCOUNT", "CUENTA", "账号"), 12, GOLD, true));
+        userField = field(t("JianguoYun e-mail", "Correo de JianguoYun", "坚果云邮箱"));
+        userField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
+        account.addView(userField, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(44)));
 
+        account.addView(text(t("PASSWORD", "CONTRASEÑA", "密码"), 12, GOLD, true));
+        LinearLayout passwordRow = new LinearLayout(this);
+        passwordRow.setOrientation(LinearLayout.HORIZONTAL);
+        passwordRow.setGravity(Gravity.CENTER_VERTICAL);
+        passwordField = field(t("app password", "contraseña de aplicación", "应用密码"));
+        setPasswordReveal(false);
+        passwordRow.addView(passwordField, new LinearLayout.LayoutParams(0, dp(44), 1));
         reveal = new CheckBox(this);
-        reveal.setText(t("Show password", "Mostrar contraseña", "显示密码"));
+        reveal.setText(t("Show", "Ver", "显示"));
         reveal.setTextColor(CREAM);
         reveal.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        reveal.setChecked(false);
-        reveal.setOnCheckedChangeListener((button, checked) -> {
-            password.setInputType(InputType.TYPE_CLASS_TEXT | (checked
-                    ? InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-                    : InputType.TYPE_TEXT_VARIATION_PASSWORD));
-            password.setTypeface(checked ? Typeface.MONOSPACE : Typeface.DEFAULT);
-            if (checked) password.setSelection(password.getText().length());
-        });
-        content.addView(reveal);
-        content.addView(text(t("Create it in Jianguo Yun: Account information → Security → Add app password. Only MHGU saves are handled.",
-                "Créala en Jianguo Yun: Información de la cuenta → Seguridad → Añadir contraseña de aplicación. Solo se usan partidas de MHGU.",
-                "在坚果云「账户信息 → 安全选项 → 添加应用密码」生成应用密码。仅处理 MHGU 存档。"), 12, DIM, false));
+        reveal.setPadding(dp(8), 0, 0, 0);
+        reveal.setOnCheckedChangeListener((button, checked) -> setPasswordReveal(checked));
+        passwordRow.addView(reveal);
+        account.addView(passwordRow);
+        page.addView(account);
 
-        testButton = action(t("Test connection", "Probar conexión", "测试连接"));
-        testButton.setOnClickListener(v -> test());
-        addButton(content, testButton);
+        // ---- folder
+        LinearLayout folderRow = actionRow();
+        folderRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView folderLabel = text(t("GAME", "JUEGO", "游戏"), 13, GOLD, true);
+        folderLabel.setPadding(0, 0, dp(8), 0);
+        folderRow.addView(folderLabel);
+        folderGu = button("MHGU (Switch)", true);
+        folderGu.setOnClickListener(v -> selectFolder(CloudCore.FOLDER_MHGU));
+        addAction(folderRow, folderGu, 150);
+        folderXx = button("MHXX (3DS)", false);
+        folderXx.setOnClickListener(v -> selectFolder(CloudCore.FOLDER_MHXX));
+        addAction(folderRow, folderXx, 150);
+        page.addView(folderRow);
+        paintFolder();
 
-        uploadButton = action(t("Upload current save", "Subir la partida actual", "上传当前存档"));
+        // ---- actions
+        LinearLayout actions = actionRow();
+        testButton = button(t("Test", "Probar", "测试连接"), true);
+        testButton.setOnClickListener(v -> testConnection());
+        addAction(actions, testButton, 110);
+        uploadButton = button(t("Upload", "Subir", "上传"), true);
         uploadButton.setOnClickListener(v -> upload());
-        addButton(content, uploadButton);
-
-        refreshButton = action(t("Refresh cloud saves", "Actualizar la lista", "刷新云存档列表"));
+        addAction(actions, uploadButton, 110);
+        refreshButton = button(t("Refresh", "Actualizar", "刷新列表"), false);
         refreshButton.setOnClickListener(v -> refresh());
-        addButton(content, refreshButton);
+        addAction(actions, refreshButton, 130);
+        templateButton = button(t("MHXX template", "Plantilla MHXX", "MHXX 模板"), false);
+        templateButton.setOnClickListener(v -> pickTemplate());
+        addAction(actions, templateButton, 150);
+        page.addView(actions);
 
-        listTitle = text("", 15, GOLD, true);
-        listTitle.setPadding(0, dp(10), 0, 0);
-        content.addView(listTitle);
+        LinearLayout actions2 = actionRow();
+        restartButton = button(t("Restart and restore", "Reiniciar y restaurar", "重启并恢复"), true);
+        restartButton.setOnClickListener(v -> restart());
+        addAction(actions2, restartButton, 190);
+        backButton = button(t("Back", "Volver", "返回"), false);
+        backButton.setOnClickListener(v -> finish());
+        addAction(actions2, backButton, 100);
+        page.addView(actions2);
+
+        status = text("", 14, GOLD, false);
+        status.setGravity(Gravity.CENTER);
+        status.setPadding(0, dp(4), 0, dp(4));
+        page.addView(status);
+
+        listStatus = text(t("CLOUD SAVES", "PARTIDAS EN LA NUBE", "云端存档"), 13, GOLD, true);
+        listStatus.setPadding(0, dp(2), 0, 0);
+        page.addView(listStatus);
         listBox = new LinearLayout(this);
         listBox.setOrientation(LinearLayout.VERTICAL);
-        content.addView(listBox);
+        page.addView(listBox);
 
-        restoreBox = new LinearLayout(this);
-        restoreBox.setOrientation(LinearLayout.VERTICAL);
-        restoreBox.setVisibility(View.GONE);
-        restoreBox.setPadding(0, dp(10), 0, 0);
-        content.addView(restoreBox);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(page);
+        LinearLayout whole = new LinearLayout(this);
+        whole.setOrientation(LinearLayout.VERTICAL);
+        whole.setBackgroundColor(WINE);
+        whole.addView(scroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
+        whole.setOnApplyWindowInsetsListener((v, insets) -> {
+            v.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
+                    insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+            return insets;
+        });
+        setContentView(whole);
 
-        restartBox = new LinearLayout(this);
-        restartBox.setOrientation(LinearLayout.VERTICAL);
-        restartBox.setVisibility(View.GONE);
-        restartBox.setPadding(0, dp(10), 0, 0);
-        content.addView(restartBox);
-
-        root.addView(scroll, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
-        TextView hint = text(t("B or Esc: back", "B o Esc: volver", "B 或 Esc：返回"), 12, DIM, false);
-        hint.setGravity(Gravity.END);
-        root.addView(hint);
-        setContentView(root);
+        loadPreferences();
+        File home = FilesFolder.get(this);
+        if (CloudCore.hasPending(home)) {
+            say(t("A downloaded save is waiting. Press Restart and restore to apply it.",
+                    "Hay una partida descargada esperando. Pulsa Reiniciar y restaurar.",
+                    "有一个下载的存档等待恢复。请按“重启并恢复”。"), false);
+        } else {
+            say(t("Current save: ", "Partida actual: ", "当前存档：") + SaveLayout.slot(this), false);
+        }
+        testButton.requestFocus();
     }
 
-    private void say(String message, boolean error) {
-        status.setText(message);
-        status.setTextColor(error ? ALERT : GOLD);
+    private void setPasswordReveal(boolean visible) {
+        int start = passwordField == null ? 0 : passwordField.getSelectionStart();
+        int end = passwordField == null ? 0 : passwordField.getSelectionEnd();
+        passwordField.setInputType(InputType.TYPE_CLASS_TEXT
+                | (visible ? InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD : InputType.TYPE_TEXT_VARIATION_PASSWORD));
+        passwordField.setTypeface(Typeface.MONOSPACE);
+        if (start >= 0 && end >= 0) passwordField.setSelection(Math.min(start, passwordField.length()),
+                Math.min(end, passwordField.length()));
     }
 
-    private void setBusy(boolean value) {
-        busy = value;
-        View[] main = {testButton, uploadButton, refreshButton};
-        for (View view : main) if (view != null) view.setEnabled(!value);
-        for (LinearLayout box : new LinearLayout[]{listBox, restoreBox, restartBox}) {
-            if (box == null) continue;
-            for (int i = 0; i < box.getChildCount(); i++) {
-                View child = box.getChildAt(i);
-                if (child instanceof Button) child.setEnabled(!value);
-            }
+    private void paintFolder() {
+        boolean gu = CloudCore.FOLDER_MHGU.equals(folder);
+        folderGu.setTextColor(gu ? GOLD : CREAM);
+        folderGu.setBackground(plate(gu ? BRONZE : PANEL));
+        folderXx.setTextColor(gu ? CREAM : GOLD);
+        folderXx.setBackground(plate(gu ? PANEL : BRONZE));
+    }
+
+    private void selectFolder(String value) {
+        if (busy || value.equals(folder)) return;
+        folder = value;
+        paintFolder();
+        listBox.removeAllViews();
+        listStatus.setText(t("CLOUD SAVES", "PARTIDAS EN LA NUBE", "云端存档"));
+        persist();
+        if (CloudCore.FOLDER_MHXX.equals(folder)) {
+            File home = FilesFolder.get(this);
+            say(CloudCore.hasTemplate(home)
+                            ? t("MHXX selected. Upload converts the current MHGU save with the stored template.",
+                                    "MHXX seleccionado. Subir convierte tu partida MHGU con la plantilla guardada.",
+                                    "已选择 MHXX。上传时会用已保存的模板把当前 MHGU 存档转换为 3DS 存档。")
+                            : t("MHXX selected, but there is no template yet. Choose a 3DS system file first.",
+                                    "MHXX seleccionado, pero aún no hay plantilla. Elige antes un archivo system de 3DS.",
+                                    "已选择 MHXX，但还没有模板。请先选择一个 3DS 的 system 文件。"),
+                    false);
+        } else {
+            say(t("MHGU selected. Download and upload use the save format directly.",
+                    "MHGU seleccionado. Descargar y subir usan el formato directamente.",
+                    "已选择 MHGU。下载和上传直接使用该存档格式。"), false);
         }
     }
 
-    // ---- jobs ---------------------------------------------------------------------------------------------
+    // ---- preferences (never logged)
 
-    private void run(String label, Work work, Runnable done) {
-        if (busy) return;
-        setBusy(true);
-        say(label, false);
-        executor.execute(() -> {
-            try {
-                work.run();
-                ui.post(() -> {
-                    if (isFinishing() || isDestroyed()) return;
-                    setBusy(false);
-                    if (done != null) done.run();
-                });
-            } catch (Exception e) {
-                ui.post(() -> {
-                    if (isFinishing() || isDestroyed()) return;
-                    setBusy(false);
-                    say(t("Failed: ", "Error: ", "失败：") + describe(e), true);
-                });
-            }
-        });
-    }
-
-    private static String describe(Exception e) {
-        String message = e.getMessage();
-        return message == null || message.isEmpty() ? e.getClass().getSimpleName() : message;
+    private void loadPreferences() {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        userField.setText(prefs.getString(PREF_USER, ""));
+        passwordField.setText(prefs.getString(PREF_PASSWORD, ""));
+        String saved = prefs.getString(PREF_FOLDER, CloudCore.FOLDER_MHGU);
+        folder = CloudCore.FOLDER_MHXX.equals(saved) ? CloudCore.FOLDER_MHXX : CloudCore.FOLDER_MHGU;
+        paintFolder();
     }
 
     private void persist() {
-        prefs.edit()
-                .putString(PREF_EMAIL, email.getText().toString().trim())
-                .putString(PREF_PASSWORD, password.getText().toString())
+        if (userField == null || passwordField == null) return;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString(PREF_USER, userField.getText().toString().trim())
+                .putString(PREF_PASSWORD, passwordField.getText().toString())
+                .putString(PREF_FOLDER, folder)
                 .apply();
     }
 
-    private WebDavClient dav() throws Exception {
-        return new WebDavClient(prefs.getString(PREF_EMAIL, ""), prefs.getString(PREF_PASSWORD, ""), WebDavClient.ROOT);
+    private WebDavClient client() {
+        // Only called on the UI thread: the worker gets the client as a captured value.
+        return new WebDavClient(userField.getText().toString().trim(), passwordField.getText().toString());
     }
-
-    private void test() {
-        persist();
-        run(t("Testing the connection…", "Probando la conexión...", "正在测试连接…"),
-                () -> dav().test(),
-                () -> say(t("Connection OK.", "Conexión correcta.", "连接成功。"), false));
-    }
-
-    private void upload() {
-        persist();
-        final AtomicReference<String> uploaded = new AtomicReference<>();
-        run(t("Preparing the upload…", "Preparando la subida...", "正在准备上传…"), () -> {
-            File home = FilesFolder.get(this);
-            if (CloudCore.hasPending(home)) {
-                throw new java.io.IOException(t("a restore is waiting; restart before uploading",
-                        "hay una restauración pendiente; reinicia antes de subir",
-                        "有待恢复的存档；请先重启再上传"));
-            }
-            File live = new File(SaveLayout.slot(this), "system");
-            byte[] save = CloudCore.read(live);
-            SaveConverter.requireMhgu(save);
-            if (!Arrays.equals(save, CloudCore.read(live))) {
-                throw new java.io.IOException(t("the game is saving right now; try again in a moment",
-                        "el juego está guardando; inténtalo de nuevo en un momento",
-                        "游戏正在保存，请稍后再试"));
-            }
-            byte[] zip = ZipExporter.pack(save, new Date());
-            uploaded.set(dav().upload(CloudCore.uploadName(System.currentTimeMillis()), zip));
-        }, () -> say(t("Uploaded and read back identical: ", "Subida completada y verificada: ",
-                "上传完成，回读一致：") + uploaded.get(), false));
-    }
-
-    private void refresh() {
-        persist();
-        final AtomicReference<List<WebDavClient.Item>> result = new AtomicReference<>();
-        run(t("Reading the cloud folder…", "Leyendo la carpeta en la nube...", "正在读取云存档…"),
-                () -> result.set(dav().archives()),
-                () -> showList(result.get()));
-    }
-
-    private void showList(List<WebDavClient.Item> items) {
-        listBox.removeAllViews();
-        listTitle.setText(t("Cloud saves (", "Partidas en la nube (", "云存档（") + items.size() + ")");
-        if (items.isEmpty()) {
-            listBox.addView(text(t("No cloud saves yet.", "Todavía no hay partidas en la nube.", "还没有云存档。"), 14, CREAM, false));
-        }
-        for (WebDavClient.Item item : items) {
-            Button row = action(item.name + "\n" + size(item.size) + " · " + date(item.modified));
-            row.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-            row.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-            row.setPadding(dp(12), dp(6), dp(12), dp(6));
-            row.setOnClickListener(v -> download(item));
-            addButton(listBox, row);
-        }
-        say(t("Cloud saves: ", "Partidas en la nube: ", "云存档：") + items.size(), false);
-    }
-
-    private static String size(long bytes) {
-        return bytes <= 0 ? "?" : ((bytes + 1023) / 1024) + " KB";
-    }
-
-    private static String date(String raw) {
-        if (raw == null || raw.isEmpty()) return "";
-        try {
-            Date parsed = new SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US).parse(raw);
-            return parsed == null ? raw : new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(parsed);
-        } catch (Exception e) {
-            return raw;
-        }
-    }
-
-    private void download(WebDavClient.Item item) {
-        persist();
-        final AtomicReference<byte[]> result = new AtomicReference<>();
-        run(t("Downloading and checking…", "Descargando y comprobando...", "正在下载并校验…"), () -> {
-            byte[] zip = dav().download(item);
-            result.set(SaveArchive.extract(zip));
-        }, () -> offerRestore(item.name, result.get()));
-    }
-
-    private void offerRestore(String name, byte[] save) {
-        downloaded = save;
-        downloadedName = name;
-        restoreBox.removeAllViews();
-        restoreBox.setVisibility(View.VISIBLE);
-        restoreBox.addView(text(t("Downloaded and verified: ", "Descargada y verificada: ", "已下载并校验：") + name
-                + "\n" + t("Restore it the next time the app starts?",
-                "¿Restaurarla la próxima vez que se abra la app?",
-                "下次启动应用时恢复这份存档？"), 13, CREAM, false));
-        Button restore = action(t("Restore on next start", "Restaurar al iniciar", "下次启动时恢复"));
-        restore.setOnClickListener(v -> stageRestore());
-        addButton(restoreBox, restore);
-        Button cancel = action(t("Cancel", "Cancelar", "取消"));
-        cancel.setOnClickListener(v -> {
-            restoreBox.removeAllViews();
-            restoreBox.setVisibility(View.GONE);
-            downloaded = null;
-            downloadedName = null;
-        });
-        addButton(restoreBox, cancel);
-        restore.requestFocus();
-        say(t("Cloud save verified; nothing was changed.", "Partida verificada; no se cambió nada.", "云存档已校验，未改动本地存档。"), false);
-    }
-
-    private void stageRestore() {
-        final byte[] save = downloaded;
-        final String name = downloadedName;
-        if (save == null) return;
-        run(t("Staging the restore…", "Preparando la restauración...", "正在准备恢复…"),
-                () -> CloudCore.stage(this, save),
-                () -> {
-                    downloaded = null;
-                    downloadedName = null;
-                    restoreBox.removeAllViews();
-                    restoreBox.setVisibility(View.GONE);
-                    showRestart(name);
-                    say(t("Restore staged. Restart the app to apply it.",
-                            "Restauración preparada. Reinicia la app para aplicarla.",
-                            "恢复已准备，请重启应用以应用。"), false);
-                });
-    }
-
-    private void showRestart(String name) {
-        restartBox.removeAllViews();
-        restartBox.setVisibility(View.VISIBLE);
-        restartBox.addView(text((name == null ? "" : name + "\n")
-                + t("The save is applied before the game starts. If the game saves before you restart, the restore is cancelled for safety.",
-                "La partida se aplica antes de que arranque el juego. Si el juego guarda antes de reiniciar, la restauración se cancela por seguridad.",
-                "存档会在游戏启动前应用。若游戏在重启前保存，恢复会出于安全自动取消。"), 13, CREAM, false));
-        Button restart = action(t("Restart now", "Reiniciar ahora", "立即重启"));
-        restart.setOnClickListener(v -> restartNow());
-        addButton(restartBox, restart);
-        Button later = action(t("Later", "Más tarde", "稍后"));
-        later.setOnClickListener(v -> finish());
-        addButton(restartBox, later);
-        restart.requestFocus();
-    }
-
-    private void restartNow() {
-        if (busy || restarting) return;
-        restarting = true;
-        Intent intent = new Intent(this, PhoenixActivity.class);
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        intent.putExtra(PhoenixActivity.EXTRA_PID, android.os.Process.myPid());
-        startActivity(intent);
-        say(t("Restarting…", "Reiniciando...", "正在重启…"), false);
-        new Handler(Looper.getMainLooper()).postDelayed(() ->
-                android.os.Process.killProcess(android.os.Process.myPid()), 200);
-    }
-
-    // ---- lifecycle ----------------------------------------------------------------------------------------
 
     @Override
     protected void onPause() {
@@ -451,24 +356,238 @@ public class CloudActivity extends Activity {
         super.onPause();
     }
 
-    @Override
-    public void onBackPressed() {
-        if (!busy) finish();
+    // ---- operations
+
+    private void say(String message, boolean bad) {
+        if (status == null) return;
+        status.setTextColor(bad ? ALERT : GOLD);
+        status.setText(message);
+    }
+
+    private void setBusy(boolean value) {
+        busy = value;
+        for (Button button : fixedButtons) button.setEnabled(!value);
+    }
+
+    private String message(Exception error) {
+        if (error instanceof java.net.UnknownHostException) {
+            return t("Can't find dav.jianguoyun.com. Check the connection.",
+                    "No se encuentra dav.jianguoyun.com. Revisa la conexión.",
+                    "无法解析 dav.jianguoyun.com，请检查网络连接。");
+        }
+        if (error instanceof java.net.SocketTimeoutException) {
+            return t("The server took too long. Try again.",
+                    "El servidor tardó demasiado. Inténtalo de nuevo.",
+                    "服务器超时，请稍后重试。");
+        }
+        if (error instanceof javax.net.ssl.SSLException) {
+            return t("The secure connection failed. Check the device date and network.",
+                    "Falló la conexión segura. Revisa la fecha del dispositivo y la red.",
+                    "安全连接失败，请检查设备日期和网络。");
+        }
+        if (error instanceof java.net.ConnectException) {
+            return t("Can't connect to the server. Check the network.",
+                    "No se puede conectar al servidor. Revisa la red.",
+                    "无法连接服务器，请检查网络。");
+        }
+        String text = error.getMessage();
+        if (text == null || text.trim().isEmpty()) text = error.getClass().getSimpleName();
+        return text;
+    }
+
+    private boolean requireUser() {
+        if (!userField.getText().toString().trim().isEmpty()) return true;
+        say(t("Enter your JianguoYun e-mail first.", "Escribe primero tu correo de JianguoYun.",
+                "请先填写坚果云邮箱。"), true);
+        return false;
+    }
+
+    private <T> void start(String working, Work<T> work, Done<T> done) {
+        if (busy) return;
+        persist();
+        setBusy(true);
+        say(working, false);
+        worker.execute(() -> {
+            try {
+                T value = work.run();
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    String message;
+                    try {
+                        message = done.done(value);
+                    } catch (Exception e) {
+                        setBusy(false);
+                        say(message(e), true);
+                        return;
+                    }
+                    setBusy(false);
+                    say(message, false);
+                });
+            } catch (Exception e) {
+                String text = message(e);
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    setBusy(false);
+                    say(text, true);
+                });
+            }
+        });
+    }
+
+    private void testConnection() {
+        if (!requireUser()) return;
+        final WebDavClient client = client();
+        start(t("Connecting…", "Conectando...", "正在连接…"), () -> {
+            client.test();
+            return null;
+        }, ignored -> t("Connection OK. The account can use WebDAV.",
+                "Conexión correcta. La cuenta puede usar WebDAV.",
+                "连接成功，账号可以使用 WebDAV。"));
+    }
+
+    private void upload() {
+        if (!requireUser()) return;
+        final String chosen = folder;
+        final WebDavClient client = client();
+        start(t("Uploading…", "Subiendo...", "正在上传…"), () -> CloudCore.upload(
+                FilesFolder.get(this), SaveLayout.slot(this), chosen, client), name -> {
+            if (CloudCore.FOLDER_MHXX.equals(chosen)) {
+                return t("Uploaded " + name + " (converted from MHGU to MHXX).",
+                        "Subido " + name + " (convertido de MHGU a MHXX).",
+                        "已上传 " + name + "（已从 MHGU 转换为 MHXX）。");
+            }
+            return t("Uploaded " + name + ".", "Subido " + name + ".", "已上传 " + name + "。");
+        });
+    }
+
+    private void refresh() {
+        if (!requireUser()) return;
+        final String chosen = folder;
+        final WebDavClient client = client();
+        start(t("Reading the cloud list…", "Leyendo la lista...", "正在读取云端列表…"),
+                () -> client.list(chosen), items -> {
+                    showList(items);
+                    return items.isEmpty()
+                            ? t("No saves in /MH存档/" + chosen + " yet.",
+                                    "Aún no hay partidas en /MH存档/" + chosen + ".",
+                                    "/MH存档/" + chosen + " 里还没有存档。")
+                            : t(items.size() + " save(s).", items.size() + " partida(s).",
+                                    "共 " + items.size() + " 个存档。");
+                });
+    }
+
+    private void download(WebDavClient.Item item) {
+        if (busy || !requireUser()) return;
+        final String chosen = folder;
+        final WebDavClient client = client();
+        start(t("Downloading and checking…", "Descargando y revisando...", "正在下载并校验…"), () ->
+                CloudCore.download(FilesFolder.get(this), SaveLayout.slot(this), chosen, item.name, client), file ->
+                t("Downloaded and staged: " + item.name + ". The current save is unchanged. "
+                                + "Press Restart and restore to apply it.",
+                        "Descargado y preparado: " + item.name + ". La partida actual no cambió. "
+                                + "Pulsa Reiniciar y restaurar para aplicarlo.",
+                        "已下载并暂存：" + item.name + "。当前存档未改动。"
+                                + "请按“重启并恢复”来应用。"));
+    }
+
+    private void showList(List<WebDavClient.Item> items) {
+        listBox.removeAllViews();
+        if (items.isEmpty()) {
+            TextView empty = text(t("Nothing here yet.", "Todavía no hay nada.", "这里还没有存档。"), 13, CREAM, false);
+            empty.setPadding(dp(4), dp(4), dp(4), dp(4));
+            listBox.addView(empty);
+            return;
+        }
+        for (WebDavClient.Item item : items) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setBackground(plate(PANEL));
+            row.setPadding(dp(10), dp(5), dp(10), dp(5));
+
+            LinearLayout labels = new LinearLayout(this);
+            labels.setOrientation(LinearLayout.VERTICAL);
+            TextView name = text(item.name, 14, CREAM, true);
+            name.setSingleLine(true);
+            name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+            labels.addView(name);
+            TextView detail = text(detail(item), 12, Color.rgb(200, 180, 150), false);
+            detail.setSingleLine(true);
+            labels.addView(detail);
+            row.addView(labels, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+
+            Button download = button(t("Download", "Descargar", "下载"), false);
+            fixedButtons.remove(download);  // (rebuilt with the list; the busy flag guards clicks)
+            download.setOnClickListener(v -> download(item));
+            LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(dp(120), dp(42));
+            size.setMargins(dp(8), 0, 0, 0);
+            row.addView(download, size);
+
+            LinearLayout.LayoutParams margin = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            margin.setMargins(0, dp(3), 0, dp(3));
+            listBox.addView(row, margin);
+        }
+    }
+
+    private String detail(WebDavClient.Item item) {
+        String date = item.modifiedAt > 0
+                ? new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(new Date(item.modifiedAt))
+                : item.modified;
+        String size = item.size > 0
+                ? String.format(Locale.ROOT, "%.2f MB", item.size / (1024.0 * 1024.0))
+                : "";
+        if (date == null || date.isEmpty()) return size;
+        return size.isEmpty() ? date : date + " · " + size;
+    }
+
+    private void pickTemplate() {
+        if (busy) return;
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        try {
+            startActivityForResult(intent, PICK_TEMPLATE);
+        } catch (ActivityNotFoundException e) {
+            say(t("This device has no file picker.", "Este dispositivo no tiene selector de archivos.",
+                    "此设备没有可用的文件选择器。"), true);
+        }
     }
 
     @Override
-    public boolean dispatchKeyEvent(KeyEvent event) {
-        int key = event.getKeyCode();
-        if (key == KeyEvent.KEYCODE_BUTTON_B || key == KeyEvent.KEYCODE_ESCAPE) {
-            if (event.getAction() == KeyEvent.ACTION_UP && !busy) finish();
-            return true;
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != PICK_TEMPLATE || resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        final Uri uri = data.getData();
+        start(t("Checking the MHXX template…", "Revisando la plantilla MHXX...", "正在检查 MHXX 模板…"), () -> {
+            try (InputStream in = getContentResolver().openInputStream(uri)) {
+                CloudCore.importTemplate(FilesFolder.get(this), in);
+            }
+            return null;
+        }, ignored -> t("MHXX template saved (4,726,152 bytes). Uploading in MHXX converts the current save.",
+                "Plantilla MHXX guardada (4.726.152 bytes). Subir en MHXX convierte la partida actual.",
+                "已保存 MHXX 模板（4,726,152 字节）。在 MHXX 中上传时会转换当前存档。"));
+    }
+
+    private void restart() {
+        if (busy) return;
+        File home = FilesFolder.get(this);
+        if (!CloudCore.hasPending(home)) {
+            say(t("There is no staged save to restore.", "No hay una partida preparada para restaurar.",
+                    "没有等待恢复的存档。"), true);
+            return;
         }
-        return super.dispatchKeyEvent(event);
+        say(t("Restarting…", "Reiniciando...", "正在重启…"), false);
+        Intent intent = new Intent(this, PhoenixActivity.class);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        intent.putExtra(PhoenixActivity.EXTRA_PID, Process.myPid());
+        startActivity(intent);
+        new Handler(Looper.getMainLooper()).postDelayed(() -> Process.killProcess(Process.myPid()), 200);
     }
 
     @Override
     protected void onDestroy() {
-        executor.shutdownNow();
+        if (worker != null) worker.shutdownNow();
         super.onDestroy();
     }
 }

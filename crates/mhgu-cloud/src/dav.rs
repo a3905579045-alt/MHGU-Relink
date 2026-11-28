@@ -1,286 +1,315 @@
-//! Blocking WebDAV client for the fixed JianguoYun server and folder.
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 MHGU-Relink contributors
 
-use std::io::Read;
-use std::time::Duration;
+//! Blocking JianguoYun WebDAV operations: test, list, upload, download.
+//!
+//! The client is deliberately small: Basic auth over the fixed HTTPS origin, no
+//! redirects, `Accept-Encoding: identity`, bounded response reads, and a 180-second
+//! deadline for the whole user operation.
 
+use crate::xml::RemoteFile;
+use crate::{convert, folder_path, save, xml, zip, Error, Result, DAV_ROOT, FOLDER_XX};
 use base64::Engine as _;
+use std::fmt::Write as _;
+use std::io::Read;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
-use crate::xml::{self, Entry};
-use crate::{Error, Result, FOLDER, FOLDER_PATH, MAX_ZIP, SERVER};
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const OVERALL_TIMEOUT: Duration = Duration::from_secs(180);
+const MAX_DOWNLOAD: usize = 16 * 1024 * 1024;
+const USER_AGENT: &str = "MHGU-Relink/0.1 (cloud saves)";
+const PROPFIND_BODY: &[u8] = br#"<?xml version="1.0" encoding="utf-8"?>
+<d:propfind xmlns:d="DAV:"><d:prop><d:getlastmodified/><d:getcontentlength/><d:resourcetype/></d:prop></d:propfind>"#;
 
-const PROPFIND_BODY: &[u8] = b"<?xml version=\"1.0\" encoding=\"utf-8\"?>\
-<d:propfind xmlns:d=\"DAV:\"><d:prop><d:resourcetype/>\
-<d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>";
-const XML_CONTENT_TYPE: &str = "application/xml; charset=utf-8";
-const MAX_XML_RESPONSE: usize = 2 * 1024 * 1024;
-const MAX_ERROR_BODY: usize = 64 * 1024;
-
-pub struct Dav {
-    agent: ureq::Agent,
-    auth: String,
+/// One user operation (test, list, upload, or download). The deadline covers all HTTP
+/// requests the operation makes, including the upload read-back.
+pub struct Cloud {
+    user: String,
+    password: String,
+    started: Instant,
 }
 
-impl Dav {
+impl Cloud {
+    /// Validate credentials and start the operation deadline.
     pub fn new(user: &str, password: &str) -> Result<Self> {
-        let user = user.trim();
         if user.is_empty() || password.is_empty() {
-            return Err(Error("请填写坚果云账号和应用密码。".into()));
+            return Err(Error::new("请填写坚果云账号和应用密码。"));
+        }
+        if user.len() > 1024 || password.len() > 4096 {
+            return Err(Error::new("坚果云账号或应用密码过长。"));
         }
         if user.contains(':') {
-            return Err(Error("坚果云账号不能包含冒号（:）。".into()));
+            return Err(Error::new("坚果云账号不能包含冒号。"));
         }
-        if has_header_break(user) || has_header_break(password) {
-            return Err(Error("账号或应用密码包含无效字符。".into()));
+        if user.chars().any(|ch| ch.is_control()) || password.chars().any(|ch| ch.is_control()) {
+            return Err(Error::new("坚果云账号或应用密码包含非法字符。"));
         }
-
-        let encoded =
-            base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(15))
-            .timeout(Duration::from_secs(180))
-            .redirects(0)
-            .user_agent("MHGU-Relink-Cloud/1")
-            .build();
         Ok(Self {
-            agent,
-            auth: format!("Basic {encoded}"),
+            user: user.to_owned(),
+            password: password.to_owned(),
+            started: Instant::now(),
         })
     }
 
-    /// Verify credentials against the server root (WebDAV PROPFIND).
+    fn remaining(&self) -> Result<Duration> {
+        let remaining = OVERALL_TIMEOUT
+            .checked_sub(self.started.elapsed())
+            .filter(|left| *left > Duration::from_millis(20))
+            .ok_or_else(|| Error::new("坚果云操作超时。"))?;
+        Ok(remaining)
+    }
+
+    fn agent(&self) -> Result<ureq::Agent> {
+        let remaining = self.remaining()?;
+        Ok(ureq::AgentBuilder::new()
+            .timeout_connect(remaining.min(CONNECT_TIMEOUT))
+            .timeout(remaining)
+            .redirects(0)
+            .user_agent(USER_AGENT)
+            .build())
+    }
+
+    fn authorization(&self) -> String {
+        let token = base64::engine::general_purpose::STANDARD
+            .encode(format!("{}:{}", self.user, self.password));
+        format!("Basic {token}")
+    }
+
+    fn propfind(&self, url: &str, depth: u8) -> Result<Vec<u8>> {
+        let agent = self.agent()?;
+        let authorization = self.authorization();
+        let depth = if depth == 0 { "0" } else { "1" };
+        let response = agent
+            .request("PROPFIND", url)
+            .set("Authorization", &authorization)
+            .set("Accept-Encoding", "identity")
+            .set("Depth", depth)
+            .set("Content-Type", "application/xml; charset=utf-8")
+            .send_bytes(PROPFIND_BODY)
+            .map_err(request_error)?;
+        let status = response.status();
+        if status != 207 && status != 200 {
+            return Err(status_error(status));
+        }
+        read_capped(response, xml::MAX_XML)
+    }
+
+    fn get(&self, url: &str) -> Result<Vec<u8>> {
+        let agent = self.agent()?;
+        let authorization = self.authorization();
+        let response = agent
+            .request("GET", url)
+            .set("Authorization", &authorization)
+            .set("Accept-Encoding", "identity")
+            .call()
+            .map_err(request_error)?;
+        let status = response.status();
+        if status != 200 {
+            return Err(status_error(status));
+        }
+        read_capped(response, MAX_DOWNLOAD)
+    }
+
+    fn put_new(&self, url: &str, body: &[u8]) -> Result<()> {
+        let agent = self.agent()?;
+        let authorization = self.authorization();
+        let response = agent
+            .request("PUT", url)
+            .set("Authorization", &authorization)
+            .set("Accept-Encoding", "identity")
+            .set("Content-Type", "application/zip")
+            .set("If-None-Match", "*")
+            .send_bytes(body)
+            .map_err(request_error)?;
+        match response.status() {
+            200 | 201 | 204 => Ok(()),
+            status => Err(status_error(status)),
+        }
+    }
+
+    /// Verify credentials and that the server answers a Depth-0 PROPFIND with XML.
     pub fn test(&self) -> Result<()> {
-        let url = format!("{SERVER}/");
-        let (code, _) = self.request(
-            "PROPFIND",
-            &url,
-            Some(PROPFIND_BODY),
-            Some(XML_CONTENT_TYPE),
-            &[("Depth", "0")],
-            MAX_XML_RESPONSE,
-        )?;
-        if code == 207 || code == 200 {
-            Ok(())
+        let url = format!("{DAV_ROOT}/");
+        let body = self.propfind(&url, 0)?;
+        xml::ensure_multistatus(&body)
+    }
+
+    /// List files in the fixed folder, newest first, at most `max` items.
+    pub fn list(&self, folder: &str, max: usize) -> Result<Vec<RemoteFile>> {
+        let _ = folder_path(folder)?;
+        let url = folder_url(folder, true)?;
+        let body = self.propfind(&url, 1)?;
+        xml::parse_propfind(&body, folder, max)
+    }
+
+    /// Upload the current save. MHXX saves are converted with `template` (a 3DS save);
+    /// MHGU ignores `template`. A same-named cloud file is never overwritten.
+    pub fn upload(
+        &self,
+        folder: &str,
+        save_path: &Path,
+        template: Option<&Path>,
+        name: &str,
+    ) -> Result<()> {
+        let _ = folder_path(folder)?;
+        validate_name(name)?;
+        let gu = save::read_gu(save_path)?;
+        let payload = if folder == FOLDER_XX {
+            let template = template
+                .filter(|path| !path.as_os_str().is_empty())
+                .ok_or_else(|| Error::new("MHXX 上传需要 3DS 模板存档路径。"))?;
+            let template = save::read_xx(template)?;
+            let converted = convert::gu_to_xx(&gu, &template)?;
+            save::validate_xx(&converted)?;
+            converted
         } else {
-            Err(unexpected(code))
-        }
-    }
-
-    /// List archives in `/MH存档/MHGU`, newest first, at most `max`.
-    pub fn list(&self, max: usize) -> Result<Vec<Entry>> {
-        let url = collection_url();
-        let (code, body) = self.request(
-            "PROPFIND",
-            &url,
-            Some(PROPFIND_BODY),
-            Some(XML_CONTENT_TYPE),
-            &[("Depth", "1")],
-            MAX_XML_RESPONSE,
-        )?;
-        if code == 404 {
-            return Ok(Vec::new());
-        }
-        if code != 207 {
-            return Err(unexpected(code));
-        }
-        let mut entries = xml::parse_listing(&body, FOLDER_PATH)?;
-        entries
-            .retain(|entry| !entry.directory && entry.name.to_ascii_lowercase().ends_with(".zip"));
-        xml::sort_newest_first(&mut entries);
-        entries.truncate(max);
-        Ok(entries)
-    }
-
-    /// Create the fixed folder chain if the account does not have it yet.
-    pub fn ensure_folder(&self) -> Result<()> {
-        self.ensure_dir("/MH存档")?;
-        self.ensure_dir(FOLDER)
-    }
-
-    fn ensure_dir(&self, path: &str) -> Result<()> {
-        let url = format!("{}{}/", SERVER, encode_path(path));
-        let (code, _) = self.request(
-            "PROPFIND",
-            &url,
-            Some(PROPFIND_BODY),
-            Some(XML_CONTENT_TYPE),
-            &[("Depth", "0")],
-            MAX_ERROR_BODY,
-        )?;
-        if code == 207 || code == 200 {
-            return Ok(());
-        }
-        if code != 404 {
-            return Err(unexpected(code));
-        }
-        let (code, _) = self.request("MKCOL", &url, Some(&[]), None, &[], MAX_ERROR_BODY)?;
-        if code == 201 || code == 204 || code == 405 {
-            return Ok(());
-        }
-        if code == 409 {
-            return Err(Error("无法创建云端目录，请检查坚果云应用授权。".into()));
-        }
-        Err(unexpected(code))
-    }
-
-    /// Upload `zip` under `name`; refuse to overwrite and verify the readback.
-    pub fn upload(&self, zip: &[u8], name: &str) -> Result<()> {
-        if zip.len() > MAX_ZIP {
-            return Err(Error("ZIP 超过 16 MB 限制。".into()));
-        }
-        self.ensure_folder()?;
-        let url = item_url(name);
-        let (code, _) = self.request(
-            "PUT",
-            &url,
-            Some(zip),
-            Some("application/zip"),
-            &[("If-None-Match", "*")],
-            MAX_ERROR_BODY,
-        )?;
-        if code == 412 {
-            return Err(Error("云端已有同名文件，不会覆盖。请换一个文件名。".into()));
-        }
-        if code != 201 && code != 204 {
-            return Err(unexpected(code));
-        }
-        let remote = self.get(name)?;
-        if remote != zip {
-            return Err(Error(
-                "上传已接收，但回读校验不一致，请勿使用此云端存档恢复。".into(),
-            ));
+            gu
+        };
+        let archive = zip::pack_system(&payload)?;
+        let url = file_url(folder, name)?;
+        self.put_new(&url, &archive)?;
+        let downloaded = self.get(&url)?;
+        if downloaded != archive {
+            return Err(Error::new("上传后校验失败：云端内容与本地不一致。"));
         }
         Ok(())
     }
 
-    /// Download one remote archive, capped at 16 MB.
-    pub fn get(&self, name: &str) -> Result<Vec<u8>> {
-        let url = item_url(name);
-        let (code, body) = self.request("GET", &url, None, None, &[], MAX_ZIP)?;
-        if code == 404 {
-            return Err(Error("云端存档不存在或已被删除。".into()));
-        }
-        if code != 200 {
-            return Err(unexpected(code));
-        }
-        Ok(body)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn request(
+    /// Download `remote_name` into `save_path`. MHXX archives are converted with
+    /// `template` (the current MHGU save); MHGU ignores `template`. The target is only
+    /// replaced after the download, ZIP, size, marker and conversion all validate.
+    pub fn download(
         &self,
-        method: &str,
-        url: &str,
-        body: Option<&[u8]>,
-        content_type: Option<&str>,
-        headers: &[(&str, &str)],
-        limit: usize,
-    ) -> Result<(u16, Vec<u8>)> {
-        let mut request = self
-            .agent
-            .request(method, url)
-            .set("Authorization", &self.auth)
-            .set("Accept-Encoding", "identity");
-        if let Some(content_type) = content_type {
-            request = request.set("Content-Type", content_type);
-        }
-        for (name, value) in headers {
-            request = request.set(name, value);
-        }
-
-        let outcome = match body {
-            Some(bytes) => request.send_bytes(bytes),
-            None if method == "GET" => request.call(),
-            None => request.send_bytes(&[]),
+        folder: &str,
+        remote_name: &str,
+        save_path: &Path,
+        template: Option<&Path>,
+    ) -> Result<()> {
+        let _ = folder_path(folder)?;
+        validate_name(remote_name)?;
+        let template_data = if folder == FOLDER_XX {
+            let template = template
+                .filter(|path| !path.as_os_str().is_empty())
+                .ok_or_else(|| Error::new("MHXX 下载需要当前 MHGU 存档作为模板。"))?;
+            Some(save::read_gu(template)?)
+        } else {
+            None
         };
-
-        let response = match outcome {
-            Ok(response) => response,
-            Err(ureq::Error::Status(_, response)) => response,
-            Err(error) => return Err(Error(format!("无法连接坚果云：{error}"))),
+        let url = file_url(folder, remote_name)?;
+        let archive = self.get(&url)?;
+        let expected = if folder == FOLDER_XX { save::XX_SIZE } else { save::GU_SIZE };
+        let payload = zip::extract_system(&archive, expected)?;
+        let gu = if folder == FOLDER_XX {
+            let template = template_data
+                .as_deref()
+                .ok_or_else(|| Error::new("内部错误：缺少 MHGU 模板存档。"))?;
+            let out = convert::xx_to_gu(&payload, template)?;
+            save::validate_gu(&out)?;
+            out
+        } else {
+            save::validate_gu(&payload)?;
+            payload
         };
-        let code = response.status();
+        save::write_atomic_gu(save_path, &gu)
+    }
+}
 
-        if (300..400).contains(&code) {
-            return Err(Error(
-                "云端地址发生重定向，已停止请求以保护账号信息。".into(),
-            ));
-        }
-        if let Some(error) = status_error(code) {
-            return Err(error);
-        }
-        if !(200..300).contains(&code) {
-            return Ok((code, Vec::new()));
-        }
+fn read_capped(response: ureq::Response, limit: usize) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    response
+        .into_reader()
+        .take(limit as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(|error| Error::new(format!("读取云端响应失败：{error}")))?;
+    if data.len() > limit {
+        return Err(Error::new("云端响应过大。"));
+    }
+    Ok(data)
+}
 
-        if let Some(length) = response
-            .header("Content-Length")
-            .and_then(|value| value.parse::<u64>().ok())
-        {
-            if length > limit as u64 {
-                return Err(Error("云端返回的数据过大。".into()));
+fn request_error(error: ureq::Error) -> Error {
+    match error {
+        ureq::Error::Status(status, _) => status_error(status),
+        ureq::Error::Transport(transport) => {
+            let kind = match transport.kind() {
+                ureq::ErrorKind::Dns => "域名解析失败",
+                ureq::ErrorKind::ConnectionFailed => "连接失败",
+                ureq::ErrorKind::Io => "网络读写失败",
+                ureq::ErrorKind::TooManyRedirects => "重定向过多",
+                ureq::ErrorKind::InsecureRequestHttpsOnly => "连接不安全",
+                _ => "网络错误",
+            };
+            match transport.message() {
+                Some(detail) => Error::new(format!("无法连接坚果云（{kind}）：{detail}")),
+                None => Error::new(format!("无法连接坚果云（{kind}）。")),
             }
         }
-        let mut reader = response.into_reader().take(limit as u64 + 1);
-        let mut data = Vec::new();
-        reader
-            .read_to_end(&mut data)
-            .map_err(|error| Error(format!("读取云端响应失败：{error}")))?;
-        if data.len() > limit {
-            return Err(Error("云端返回的数据过大。".into()));
-        }
-        Ok((code, data))
     }
 }
 
-fn status_error(code: u16) -> Option<Error> {
-    let message = match code {
-        401 => "账号或应用密码不正确。请使用坚果云生成的应用密码。",
-        403 => "坚果云拒绝访问，请检查应用授权和目录权限。",
-        429 => "请求过于频繁，请稍后重试。",
-        507 => "云端空间或流量不足，请检查坚果云账号配额。",
-        _ => return None,
-    };
-    Some(Error(message.into()))
+fn status_error(status: u16) -> Error {
+    match status {
+        300..=399 => Error::new("服务器要求重定向，已拒绝连接。"),
+        401 | 403 => Error::new("坚果云账号或应用密码不正确，或没有权限。"),
+        404 => Error::new("云端目录或文件不存在。"),
+        409 | 412 => Error::new("云端已有同名文件或请求冲突，不会覆盖。"),
+        413 => Error::new("上传的云存档过大。"),
+        429 => Error::new("请求过于频繁，请稍后再试。"),
+        507 => Error::new("坚果云空间不足。"),
+        500..=599 => Error::new(format!("坚果云服务器暂时不可用（HTTP {status}）。")),
+        _ => Error::new(format!("坚果云请求失败（HTTP {status}）。")),
+    }
 }
 
-fn unexpected(code: u16) -> Error {
-    Error(format!(
-        "云端请求失败（HTTP {code}），请检查网络和账号配额后重试。"
-    ))
-}
-
-fn has_header_break(value: &str) -> bool {
-    value.chars().any(|c| c == '\r' || c == '\n')
-}
-
-pub fn collection_url() -> String {
-    format!("{SERVER}{}/", encode_path(FOLDER))
-}
-
-pub fn item_url(name: &str) -> String {
-    format!("{SERVER}{}/{}", encode_path(FOLDER), encode_segment(name))
-}
-
-fn encode_path(path: &str) -> String {
-    path.split('/')
-        .map(encode_segment)
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-fn encode_segment(segment: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(segment.len());
-    for &byte in segment.as_bytes() {
+fn encode_segment(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 3);
+    for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
             out.push(byte as char);
         } else {
-            out.push('%');
-            out.push(HEX[(byte >> 4) as usize] as char);
-            out.push(HEX[(byte & 0xf) as usize] as char);
+            let _ = write!(out, "%{byte:02X}");
         }
     }
     out
+}
+
+fn encode_path(path: &str) -> String {
+    path.split('/').map(encode_segment).collect::<Vec<_>>().join("/")
+}
+
+fn folder_url(folder: &str, trailing_slash: bool) -> Result<String> {
+    let path = encode_path(folder_path(folder)?);
+    let mut url = format!("{DAV_ROOT}{path}");
+    if trailing_slash {
+        url.push('/');
+    }
+    Ok(url)
+}
+
+fn file_url(folder: &str, name: &str) -> Result<String> {
+    validate_name(name)?;
+    let path = encode_path(folder_path(folder)?);
+    Ok(format!("{DAV_ROOT}{path}/{}", encode_segment(name)))
+}
+
+fn validate_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(Error::new("云存档文件名不能为空。"));
+    }
+    if name.len() > 255 {
+        return Err(Error::new("云存档文件名过长。"));
+    }
+    if name == "." || name == ".." {
+        return Err(Error::new("云存档文件名无效。"));
+    }
+    if name
+        .bytes()
+        .any(|byte| byte == b'/' || byte == b'\\' || byte < 0x20 || byte == 0x7f)
+    {
+        return Err(Error::new("云存档文件名不能包含路径分隔符或控制字符。"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -288,38 +317,63 @@ mod tests {
     use super::*;
 
     #[test]
-    fn encodes_the_fixed_folder() {
+    fn folder_urls_are_percent_encoded_utf8() {
         assert_eq!(
-            collection_url(),
+            folder_url("MHGU", true).unwrap(),
             "https://dav.jianguoyun.com/dav/MH%E5%AD%98%E6%A1%A3/MHGU/"
         );
         assert_eq!(
-            item_url("a b.zip"),
-            "https://dav.jianguoyun.com/dav/MH%E5%AD%98%E6%A1%A3/MHGU/a%20b.zip"
+            folder_url("MHXX", false).unwrap(),
+            "https://dav.jianguoyun.com/dav/MH%E5%AD%98%E6%A1%A3/MHXX"
         );
     }
 
     #[test]
-    fn rejects_bad_credentials_locally() {
-        assert!(Dav::new("", "x").is_err());
-        assert!(Dav::new("a@b.c", "").is_err());
-        assert!(Dav::new("a:b", "x").is_err());
-        assert!(Dav::new("a\nb", "x").is_err());
-        assert!(Dav::new("a@b.c", "x\r\nInjected: 1").is_err());
-        assert!(Dav::new(" a@b.c ", "app-password").is_ok());
+    fn file_urls_encode_the_name_as_one_segment() {
+        assert_eq!(
+            file_url("MHGU", "PC save 1.zip").unwrap(),
+            "https://dav.jianguoyun.com/dav/MH%E5%AD%98%E6%A1%A3/MHGU/PC%20save%201.zip"
+        );
+        assert_eq!(
+            file_url("MHXX", "存档.zip").unwrap(),
+            "https://dav.jianguoyun.com/dav/MH%E5%AD%98%E6%A1%A3/MHXX/%E5%AD%98%E6%A1%A3.zip"
+        );
     }
 
     #[test]
-    fn error_messages_are_clear() {
-        for (code, needle) in [
-            (401, "账号或应用密码不正确"),
-            (403, "拒绝访问"),
-            (429, "请求过于频繁"),
-            (507, "空间或流量不足"),
-        ] {
-            let error = status_error(code).unwrap();
-            assert!(error.to_string().contains(needle));
+    fn unsafe_names_are_rejected() {
+        for name in ["", ".", "..", "a/b.zip", "a\\b.zip", "a\nb.zip", &"x".repeat(256)] {
+            assert!(validate_name(name).is_err(), "{name:?}");
         }
-        assert!(status_error(404).is_none());
+        validate_name("PC_MHGU_20261129_120000.zip").unwrap();
+    }
+
+    #[test]
+    fn credentials_are_validated_before_any_request() {
+        assert!(Cloud::new("", "pass").is_err());
+        assert!(Cloud::new("mail@example.com", "").is_err());
+        assert!(Cloud::new("user:name", "pass").is_err());
+        assert!(Cloud::new("user", "line\nbreak").is_err());
+        assert!(Cloud::new("mail@example.com", "app-password").is_ok());
+    }
+
+    #[test]
+    fn statuses_become_clear_chinese_errors() {
+        assert!(status_error(401).message().contains("密码"));
+        assert!(status_error(404).message().contains("不存在"));
+        assert!(status_error(412).message().contains("不会覆盖"));
+        assert!(status_error(301).message().contains("重定向"));
+        assert!(status_error(503).message().contains("HTTP 503"));
+    }
+
+    #[test]
+    fn authorization_header_is_basic_and_contains_no_newline() {
+        let cloud = Cloud::new("user@example.com", "secret").unwrap();
+        let header = cloud.authorization();
+        assert!(header.starts_with("Basic "));
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&header[6..])
+            .unwrap();
+        assert_eq!(decoded, b"user@example.com:secret");
     }
 }

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // The player's save slot: Saves/ under the app's files folder (the default), or the folder chosen in
 // [Android] SaveFolder / [Application] SaveLocation. The old MHGURecomp/save/save_0 is copied there once.
 #pragma once

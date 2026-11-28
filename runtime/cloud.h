@@ -1,5 +1,6 @@
-// PC cloud saves (JianguoYun WebDAV). The Rust crate crates/mhgu-cloud does the network, TLS and ZIP work;
-// this is the C surface used by the settings/cloud window. All calls are synchronous and may block.
+// SPDX-License-Identifier: MIT
+// PC cloud saves (JianguoYun WebDAV). The Rust crate crates/mhgu-cloud does the network, TLS, ZIP and
+// GU <-> MHXX conversion work; this is the C surface used by the settings/cloud page. All calls are blocking.
 #pragma once
 #include <stddef.h>
 
@@ -9,6 +10,7 @@ extern "C" {
 
 #define CLOUD_NAME_MAX 256
 #define CLOUD_DATE_MAX 64
+#define CLOUD_FOLDER_MAX 8
 
 typedef struct {
     char name[CLOUD_NAME_MAX];
@@ -16,16 +18,25 @@ typedef struct {
     long long size;
 } CloudItem;
 
-// 0 ok, -1 error (why, NUL terminated). The server is fixed: https://dav.jianguoyun.com/dav/,
-// the folder /MH存档/MHGU.
+// folder: "MHGU" or "MHXX" (the fixed root is /MH存档/<folder>).
+// 0 ok, -1 error (why, NUL terminated).
 int cloud_test(const char *user, const char *password, char *why, size_t why_size);
-// Newest first, at most max. *count gets the number written.
-int cloud_list(const char *user, const char *password, CloudItem *items, int max, int *count, char *why, size_t why_size);
-// Packs save_path (the game's system file) as system inside a ZIP and uploads it under name. Never overwrites.
-int cloud_upload(const char *user, const char *password, const char *save_path, const char *name, char *why, size_t why_size);
-// Downloads remote_name, validates its ZIP and system, and replaces save_path atomically. The caller backs up.
-int cloud_download(const char *user, const char *password, const char *remote_name, const char *save_path, char *why, size_t why_size);
-// Free a string returned by the Rust library (not used by the functions above, reserved for errors/lists).
+int cloud_list(const char *user, const char *password, const char *folder, CloudItem *items, int max, int *count,
+               char *why, size_t why_size);
+
+// Upload save_path. MHGU: the file is 5,159,100 bytes and is uploaded as system. MHXX: save_path is MHGU and is
+// converted to a 4,726,152-byte MHXX save using template_path (a 3DS MHXX system file). template_path is NULL/empty
+// for MHGU. Never overwrites a same-named cloud file.
+int cloud_upload(const char *user, const char *password, const char *folder, const char *save_path,
+                 const char *template_path, const char *name, char *why, size_t why_size);
+
+// Download remote_name. MHGU: writes the validated MHGU save to save_path. MHXX: the downloaded 3DS save is converted
+// to MHGU using template_path (the current MHGU save) and written to save_path. Writes atomically; on failure the
+// existing save_path is left unchanged.
+int cloud_download(const char *user, const char *password, const char *folder, const char *remote_name,
+                   const char *save_path, const char *template_path, char *why, size_t why_size);
+
+// Free a string returned by the library (reserved).
 void cloud_free(char *p);
 
 #ifdef __cplusplus

@@ -20,6 +20,7 @@ Rokk, are retained in the "MHGURecomp / gu-native (upstream)" section below.
   the full text is in the MHGU-Xth section below.
 - cimgui (third_party/cimgui): MIT License.
 - OkHttp 4.12.0, Okio 3.6.0, Kotlin 1.9.10 and JetBrains annotations 13.0 (Android cloud saves, jars in android/app/libs): Apache License 2.0, Copyright Square, Inc. and JetBrains s.r.o.; the notices are in android/app/src/main/assets/licenses/MHGUCloud-ThirdParty.txt.
+- MHGU/MHXX cloud saves and save-format conversion in android/app/src/main/java/io/github/mhsave, com/mhgu/relink/Cloud*.java and crates/mhgu-cloud: independently implemented for MHGU-Relink under the project MIT license. No GPL-licensed source code is included.
 - Rust cloud-save stack (crates/mhgu-cloud): ureq 2.12.1 (MIT/Apache-2.0), rustls 0.23 (Apache-2.0/ISC/MIT), webpki-roots (MPL-2.0), flate2 1.1 (MIT/Apache-2.0), quick-xml 0.30 (MIT), base64 0.22 (MIT/Apache-2.0), crc32fast 1.5 (MIT/Apache-2.0) and httpdate 1.0 (MIT/Apache-2.0). Their exact versions and sources are in Cargo.lock; the crates keep their own license files.
 - Dear ImGui (third_party/cimgui/imgui): MIT License.
 - Noto Sans CJK SC (android/app/src/main/assets/cjk.ttf): SIL Open Font License 1.1, Copyright 2014-2021 Adobe; its full license is in android/app/src/main/assets/licenses/NotoSansCJK-OFL.txt.

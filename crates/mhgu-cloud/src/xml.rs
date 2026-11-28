@@ -1,411 +1,74 @@
-//! Safe DAV multistatus parsing.
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 MHGU-Relink contributors
+
+//! Safe parsing of the JianguoYun WebDAV `PROPFIND` multistatus response.
 //!
-//! The parser rejects DTDs/entities, caps the document and the number of
-//! responses, verifies that every href stays inside the fixed folder and
-//! never follows links outside the server path.
+//! The parser rejects DTDs/entity declarations and NUL bytes, caps the response and
+//! list sizes, and only reports hrefs that stay on the fixed origin and inside the
+//! requested `/MH存档/<folder>/` collection.
 
-use std::collections::HashSet;
-
+use crate::{folder_path, Error, Result};
 use quick_xml::events::Event;
-use quick_xml::name::ResolveResult;
-use quick_xml::NsReader;
+use quick_xml::Reader;
+use std::cmp::Ordering;
+use std::time::SystemTime;
 
-use crate::{Error, Result};
-
-pub const MAX_LIST_XML: usize = 2 * 1024 * 1024;
-pub const MAX_RESPONSES: usize = 750;
+/// Largest PROPFIND body accepted (the HTTP layer also caps its read).
+pub const MAX_XML: usize = 4 * 1024 * 1024;
+/// Largest number of file entries parsed from one multistatus response.
+pub const MAX_LIST: usize = 4096;
+const MAX_HREF: usize = 2048;
+const MAX_FIELD: usize = 4096;
+const MAX_NAME: usize = 255;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Entry {
+pub struct RemoteFile {
     pub name: String,
     pub modified: String,
     pub size: i64,
-    pub directory: bool,
+    timestamp: Option<SystemTime>,
 }
 
 #[derive(Default)]
-struct Pending {
-    href: Option<String>,
+struct Entry {
+    href: String,
     modified: String,
-    size: Option<i64>,
-    directory: bool,
-    saw_ok_propstat: bool,
+    size_text: String,
+    collection: bool,
 }
 
-#[derive(Default)]
-struct Propstat {
-    modified: String,
-    size: Option<i64>,
-    directory: bool,
-    status: Option<bool>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Capture {
-    None,
-    Href,
-    Size,
-    Modified,
-    Status,
-}
-
-pub fn parse_listing(xml: &[u8], folder_path: &str) -> Result<Vec<Entry>> {
-    if xml.len() > MAX_LIST_XML {
-        return Err(Error("云端返回的数据过大。".into()));
+fn check_safe(body: &[u8]) -> Result<()> {
+    if body.len() > MAX_XML {
+        return Err(Error::new("云端响应过大。"));
     }
-    if xml.contains(&0) {
-        return Err(unsafe_xml());
+    if body.contains(&0) {
+        return Err(Error::new("云端响应包含 NUL 字节。"));
     }
-    let lower: Vec<u8> = xml.iter().map(|b| b.to_ascii_lowercase()).collect();
-    if contains(&lower, b"<!doctype") || contains(&lower, b"<!entity") {
-        return Err(unsafe_xml());
-    }
-
-    let mut reader = NsReader::from_reader(xml);
-    reader.trim_text(true);
-
-    let mut root_seen = false;
-    let mut responses = 0usize;
-    let mut current: Option<Pending> = None;
-    let mut propstat: Option<Propstat> = None;
-    let mut in_prop = false;
-    let mut capture = Capture::None;
-    let mut text = String::new();
-    let mut names: HashSet<String> = HashSet::new();
-    let mut entries: Vec<Entry> = Vec::new();
-
-    loop {
-        let (resolved, event) = reader.read_resolved_event().map_err(|_| unsafe_xml())?;
-        let is_dav = matches!(resolved, ResolveResult::Bound(ns) if ns.as_ref() == b"DAV:");
-
-        match event {
-            Event::Start(element) => {
-                let local = element.local_name().as_ref().to_vec();
-                if !root_seen {
-                    root_seen = true;
-                    if local != b"multistatus" || !is_dav {
-                        return Err(Error("云端未返回有效目录。".into()));
-                    }
-                }
-                if !is_dav {
-                    continue;
-                }
-                match local.as_slice() {
-                    b"response" => {
-                        responses += 1;
-                        if responses >= MAX_RESPONSES {
-                            return Err(Error(
-                                "此目录达到坚果云单次列表上限，请先将旧备份移到其他文件夹后重试。"
-                                    .into(),
-                            ));
-                        }
-                        if current.is_some() {
-                            return Err(Error("云端目录 XML 格式不安全。".into()));
-                        }
-                        current = Some(Pending::default());
-                    }
-                    b"propstat" => {
-                        if current.is_none() || propstat.is_some() {
-                            return Err(Error("云端目录 XML 格式不安全。".into()));
-                        }
-                        propstat = Some(Propstat::default());
-                    }
-                    b"prop" => {
-                        if propstat.is_some() {
-                            in_prop = true;
-                        }
-                    }
-                    b"collection" => {
-                        if in_prop {
-                            if let Some(prop) = propstat.as_mut() {
-                                prop.directory = true;
-                            }
-                        }
-                    }
-                    b"href" => {
-                        if current.is_some() && !in_prop {
-                            capture = Capture::Href;
-                            text.clear();
-                        }
-                    }
-                    b"getcontentlength" => {
-                        if in_prop {
-                            capture = Capture::Size;
-                            text.clear();
-                        }
-                    }
-                    b"getlastmodified" => {
-                        if in_prop {
-                            capture = Capture::Modified;
-                            text.clear();
-                        }
-                    }
-                    b"status" if propstat.is_some() && !in_prop => {
-                        capture = Capture::Status;
-                        text.clear();
-                    }
-                    _ => {}
-                }
+    let mut index = 0;
+    while index + 1 < body.len() {
+        if body[index] == b'<' && body[index + 1] == b'!' {
+            let rest = &body[index + 2..];
+            // Comments and CDATA are ordinary markup. Anything else beginning with `<!
+            // is a DTD/entity/element declaration, which this parser refuses outright.
+            if !(rest.starts_with(b"--") || rest.starts_with(b"[CDATA[")) {
+                return Err(Error::new("云端响应包含不允许的 XML 声明。"));
             }
-            Event::Empty(element) => {
-                let local = element.local_name().as_ref().to_vec();
-                if !root_seen {
-                    root_seen = true;
-                    if local != b"multistatus" || !is_dav {
-                        return Err(Error("云端未返回有效目录。".into()));
-                    }
-                }
-                if !is_dav {
-                    continue;
-                }
-                if local == b"collection" && in_prop {
-                    if let Some(prop) = propstat.as_mut() {
-                        prop.directory = true;
-                    }
-                }
-            }
-            Event::Text(value) => {
-                if capture != Capture::None {
-                    let decoded = value.unescape().map_err(|_| unsafe_xml())?;
-                    text.push_str(&decoded);
-                }
-            }
-            Event::CData(value) => {
-                if capture != Capture::None {
-                    let decoded = std::str::from_utf8(&value).map_err(|_| unsafe_xml())?;
-                    text.push_str(decoded);
-                }
-            }
-            Event::End(element) => {
-                if !is_dav {
-                    continue;
-                }
-                let local = element.local_name().as_ref().to_vec();
-                match local.as_slice() {
-                    b"href" => {
-                        if capture == Capture::Href {
-                            capture = Capture::None;
-                            let value = std::mem::take(&mut text);
-                            if let Some(pending) = current.as_mut() {
-                                if value.is_empty() {
-                                    return Err(Error("云端目录条目缺少地址。".into()));
-                                }
-                                match pending.href.as_ref() {
-                                    None => pending.href = Some(value),
-                                    Some(old) if *old == value => {}
-                                    Some(_) => {
-                                        return Err(Error("云端目录 XML 格式不安全。".into()))
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    b"getcontentlength" => {
-                        if capture == Capture::Size {
-                            capture = Capture::None;
-                            let value = std::mem::take(&mut text);
-                            if !value.is_empty() {
-                                if let Some(prop) = propstat.as_mut() {
-                                    if prop.size.is_none() {
-                                        let size = value
-                                            .parse::<i64>()
-                                            .map_err(|_| Error("云端文件大小无效。".into()))?;
-                                        if size < 0 {
-                                            return Err(Error("云端文件大小无效。".into()));
-                                        }
-                                        prop.size = Some(size);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    b"getlastmodified" => {
-                        if capture == Capture::Modified {
-                            capture = Capture::None;
-                            let value = std::mem::take(&mut text);
-                            if let Some(prop) = propstat.as_mut() {
-                                if prop.modified.is_empty() {
-                                    prop.modified = value;
-                                }
-                            }
-                        }
-                    }
-                    b"status" => {
-                        if capture == Capture::Status {
-                            capture = Capture::None;
-                            let value = std::mem::take(&mut text);
-                            if let Some(prop) = propstat.as_mut() {
-                                prop.status = Some(status_is_ok(&value));
-                            }
-                        }
-                    }
-                    b"prop" => in_prop = false,
-                    b"propstat" => {
-                        if let Some(prop) = propstat.take() {
-                            if let Some(pending) = current.as_mut() {
-                                if prop.status == Some(true) {
-                                    pending.saw_ok_propstat = true;
-                                    if !prop.modified.is_empty() {
-                                        pending.modified = prop.modified;
-                                    }
-                                    if prop.size.is_some() {
-                                        pending.size = prop.size;
-                                    }
-                                    pending.directory |= prop.directory;
-                                }
-                            }
-                        }
-                    }
-                    b"response" => {
-                        let pending = current
-                            .take()
-                            .ok_or_else(|| Error("云端目录 XML 格式不安全。".into()))?;
-                        let href = pending
-                            .href
-                            .ok_or_else(|| Error("云端目录条目缺少地址。".into()))?;
-                        let parsed = entry_name(&href, folder_path)?;
-                        let Some((name, directory)) = parsed else {
-                            continue;
-                        };
-                        if !pending.saw_ok_propstat {
-                            return Err(Error("无法读取部分云端文件的属性，请检查权限。".into()));
-                        }
-                        if !names.insert(name.clone()) {
-                            return Err(Error("云端返回了重复目录条目。".into()));
-                        }
-                        entries.push(Entry {
-                            name,
-                            modified: pending.modified,
-                            size: pending.size.unwrap_or(0),
-                            directory,
-                        });
-                    }
-                    _ => {}
-                }
-            }
-            Event::DocType(_) => return Err(unsafe_xml()),
-            Event::Eof => break,
-            _ => {}
         }
-    }
-
-    if !root_seen {
-        return Err(Error("云端未返回有效目录。".into()));
-    }
-    if current.is_some() {
-        return Err(Error("云端目录 XML 格式不安全。".into()));
-    }
-    Ok(entries)
-}
-
-/// Newest first; unparseable or missing dates go last. Ties use the name
-/// descending, matching the Android client's archive order.
-pub fn sort_newest_first(entries: &mut [Entry]) {
-    entries.sort_by(|a, b| {
-        let left = httpdate::parse_http_date(&a.modified).ok();
-        let right = httpdate::parse_http_date(&b.modified).ok();
-        match (left, right) {
-            (Some(left), Some(right)) => right.cmp(&left).then_with(|| b.name.cmp(&a.name)),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => b.name.cmp(&a.name),
-        }
-    });
-}
-
-fn status_is_ok(value: &str) -> bool {
-    let mut parts = value.split_whitespace();
-    matches!(parts.next(), Some(protocol) if protocol.starts_with("HTTP/"))
-        && parts.next() == Some("200")
-}
-
-/// Validate an href and return its folder-relative name.
-///
-/// Only path-absolute references and same-origin absolute URLs inside
-/// `folder_path` are accepted; other hosts, queries, fragments, encoded
-/// separators and traversal are rejected.
-const ORIGIN: &str = "https://dav.jianguoyun.com";
-
-/// Accept path-absolute references and absolute URLs for the fixed origin.
-fn href_path(href: &str) -> Result<&str> {
-    let origin = ORIGIN.as_bytes();
-    let starts_with_origin = href
-        .as_bytes()
-        .get(..origin.len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(origin));
-    let path = if starts_with_origin {
-        let rest = &href[origin.len()..];
-        rest.strip_prefix(":443").unwrap_or(rest)
-    } else {
-        href
-    };
-    if !path.starts_with('/') || path.starts_with("//") {
-        return Err(Error("云端目录包含无效地址。".into()));
-    }
-    Ok(path)
-}
-
-fn entry_name(href: &str, folder_path: &str) -> Result<Option<(String, bool)>> {
-    let href = href.trim();
-    if href.is_empty() || href.chars().any(|c| c == '?' || c == '#') {
-        return Err(Error("云端目录包含无效地址。".into()));
-    }
-    let path = href_path(href)?;
-    let decoded = percent_decode(path)?;
-    if decoded.contains('\0') {
-        return Err(Error("云端目录包含无效地址。".into()));
-    }
-    let prefix = format!("{folder_path}/");
-    if decoded == folder_path || decoded == prefix {
-        return Ok(None);
-    }
-    let rest = decoded
-        .strip_prefix(&prefix)
-        .ok_or_else(|| Error("云端目录条目超出所选文件夹。".into()))?;
-    let directory = rest.ends_with('/');
-    let name = rest.trim_end_matches('/');
-    if name.is_empty() || name.contains('/') {
-        return Err(Error("云端文件名不合法。".into()));
-    }
-    check_filename(name)?;
-    Ok(Some((name.to_string(), directory)))
-}
-
-pub fn check_filename(name: &str) -> Result<()> {
-    if name.is_empty() || name == "." || name == ".." {
-        return Err(Error("云端文件名不合法。".into()));
-    }
-    let bad = name.chars().any(|c| {
-        c == '/' || c == '\\' || c == '\0' || c < ' ' || c == '\u{7f}' || c == '\r' || c == '\n'
-    });
-    if bad {
-        return Err(Error("云端文件名不合法。".into()));
+        index += 1;
     }
     Ok(())
 }
 
-fn percent_decode(value: &str) -> Result<String> {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            if index + 2 >= bytes.len() {
-                return Err(Error("云端目录包含无效地址。".into()));
-            }
-            let high = hex_value(bytes[index + 1]);
-            let low = hex_value(bytes[index + 2]);
-            match (high, low) {
-                (Some(high), Some(low)) => out.push((high << 4) | low),
-                _ => return Err(Error("云端目录包含无效地址。".into())),
-            }
-            index += 3;
-        } else {
-            out.push(bytes[index]);
-            index += 1;
-        }
+fn xml_error(error: quick_xml::Error) -> Error {
+    Error::new(format!("云端响应 XML 解析失败：{error}"))
+}
+
+fn append(field: &mut String, text: &str) -> Result<()> {
+    if field.len().saturating_add(text.len()) > MAX_FIELD {
+        return Err(Error::new("云端响应字段过长。"));
     }
-    String::from_utf8(out).map_err(|_| Error("云端目录包含无效地址。".into()))
+    field.push_str(text);
+    Ok(())
 }
 
 fn hex_value(byte: u8) -> Option<u8> {
@@ -417,236 +80,434 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let high = hex_value(*bytes.get(index + 1)?)?;
+            let low = hex_value(*bytes.get(index + 2)?)?;
+            decoded.push(high << 4 | low);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
 }
 
-fn unsafe_xml() -> Error {
-    Error("云端目录 XML 格式不安全。".into())
+fn starts_with_ci(text: &str, prefix: &str) -> bool {
+    text.len() >= prefix.len()
+        && text.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+/// Return the decoded file name if `href` is on the fixed origin and directly inside
+/// `prefix` (the decoded `/dav/MH存档/<folder>/` path).
+fn href_name(href: &str, prefix: &str) -> Option<String> {
+    let href = href.trim();
+    if href.is_empty() || href.len() > MAX_HREF {
+        return None;
+    }
+    if href.chars().any(|ch| ch.is_control()) || href.contains('\\') || href.contains('?') || href.contains('#') {
+        return None;
+    }
+    let path = if starts_with_ci(href, "https://") {
+        let rest = &href[8..];
+        let slash = rest.find('/')?;
+        let authority = &rest[..slash];
+        if authority.contains('@')
+            || !(authority.eq_ignore_ascii_case("dav.jianguoyun.com")
+                || authority.eq_ignore_ascii_case("dav.jianguoyun.com:443"))
+        {
+            return None;
+        }
+        &rest[slash..]
+    } else if starts_with_ci(href, "http://") || href.starts_with("//") {
+        return None;
+    } else if href.starts_with('/') {
+        href
+    } else {
+        return None;
+    };
+
+    let decoded = percent_decode(path)?;
+    if decoded.chars().any(|ch| ch.is_control()) || decoded.contains('\\') {
+        return None;
+    }
+    let rest = decoded.strip_prefix(prefix)?;
+    if rest.is_empty() || rest.ends_with('/') {
+        return None; // the collection itself or a sub-collection
+    }
+    if rest.contains('/') {
+        return None; // nested entry, not a file directly in this folder
+    }
+    if rest == "." || rest == ".." || rest.len() > MAX_NAME {
+        return None;
+    }
+    Some(rest.to_owned())
+}
+
+fn finish_entry(
+    entry: Entry,
+    prefix: &str,
+    files: &mut Vec<RemoteFile>,
+    overflow: &mut bool,
+) {
+    if entry.collection {
+        return;
+    }
+    let Some(name) = href_name(&entry.href, prefix) else {
+        return;
+    };
+    if files.len() >= MAX_LIST {
+        *overflow = true;
+        return;
+    }
+    let mut modified = entry.modified.trim().to_owned();
+    if modified.chars().count() > 128 {
+        modified = modified.chars().take(128).collect();
+    }
+    let timestamp = httpdate::parse_http_date(&modified).ok();
+    let size = entry
+        .size_text
+        .trim()
+        .parse::<i64>()
+        .ok()
+        .filter(|value| *value >= 0)
+        .unwrap_or(0);
+    files.push(RemoteFile { name, modified, size, timestamp });
+}
+
+/// Verify that `body` is a safe, complete WebDAV multistatus document without extracting
+/// entries.
+pub fn ensure_multistatus(body: &[u8]) -> Result<()> {
+    check_safe(body)?;
+    let mut reader = Reader::from_reader(body);
+    let mut buffer = Vec::new();
+    let mut depth = 0usize;
+    let mut root_seen = false;
+    loop {
+        match reader.read_event_into(&mut buffer) {
+            Ok(Event::Start(event)) => {
+                if depth == 0 {
+                    if root_seen || event.local_name().as_ref() != b"multistatus" {
+                        return Err(Error::new("云端响应不是 WebDAV 多状态响应。"));
+                    }
+                    root_seen = true;
+                }
+                depth += 1;
+                if depth > 64 {
+                    return Err(Error::new("云端响应嵌套过深。"));
+                }
+            }
+            Ok(Event::Empty(event)) => {
+                if depth == 0 {
+                    if root_seen || event.local_name().as_ref() != b"multistatus" {
+                        return Err(Error::new("云端响应不是 WebDAV 多状态响应。"));
+                    }
+                    root_seen = true;
+                }
+            }
+            Ok(Event::End(_)) => {
+                if depth == 0 {
+                    return Err(Error::new("云端响应 XML 结构错误。"));
+                }
+                depth -= 1;
+            }
+            Ok(Event::Eof) => break,
+            Ok(Event::DocType(_)) => {
+                return Err(Error::new("云端响应包含不允许的 XML 声明。"));
+            }
+            Ok(_) => {}
+            Err(error) => return Err(xml_error(error)),
+        }
+        buffer.clear();
+    }
+    if !root_seen || depth != 0 {
+        return Err(Error::new("云端响应不是 WebDAV 多状态响应。"));
+    }
+    Ok(())
+}
+
+/// Parse a multistatus response for one cloud folder, returning at most `max` files,
+/// newest first.
+pub fn parse_propfind(body: &[u8], folder: &str, max: usize) -> Result<Vec<RemoteFile>> {
+    let prefix = format!("/dav{}/", folder_path(folder)?);
+    check_safe(body)?;
+
+    let mut reader = Reader::from_reader(body);
+    let mut buffer = Vec::new();
+    let mut entry = Entry::default();
+    let mut files = Vec::new();
+    let mut in_response = false;
+    let mut root_seen = false;
+    let mut overflow = false;
+    let mut text_target = 0u8;
+    let mut depth = 0usize;
+
+    loop {
+        match reader.read_event_into(&mut buffer) {
+            Ok(Event::Start(event)) => {
+                depth += 1;
+                if depth > 64 {
+                    return Err(Error::new("云端响应嵌套过深。"));
+                }
+                let name = event.local_name();
+                if !root_seen {
+                    if name.as_ref() != b"multistatus" {
+                        return Err(Error::new("云端响应不是 WebDAV 多状态响应。"));
+                    }
+                    root_seen = true;
+                }
+                match name.as_ref() {
+                    b"response" => {
+                        if in_response {
+                            return Err(Error::new("云端响应中的 response 嵌套无效。"));
+                        }
+                        entry = Entry::default();
+                        in_response = true;
+                    }
+                    b"href" if in_response => text_target = 1,
+                    b"getlastmodified" if in_response => text_target = 2,
+                    b"getcontentlength" if in_response => text_target = 3,
+                    b"collection" if in_response => entry.collection = true,
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(event)) => {
+                let name = event.local_name();
+                if !root_seen {
+                    if name.as_ref() != b"multistatus" {
+                        return Err(Error::new("云端响应不是 WebDAV 多状态响应。"));
+                    }
+                    root_seen = true;
+                }
+                if in_response && name.as_ref() == b"collection" {
+                    entry.collection = true;
+                }
+            }
+            Ok(Event::End(event)) => {
+                depth = depth.saturating_sub(1);
+                let name = event.local_name();
+                match name.as_ref() {
+                    b"href" if text_target == 1 => text_target = 0,
+                    b"getlastmodified" if text_target == 2 => text_target = 0,
+                    b"getcontentlength" if text_target == 3 => text_target = 0,
+                    b"response" if in_response => {
+                        finish_entry(std::mem::take(&mut entry), &prefix, &mut files, &mut overflow);
+                        in_response = false;
+                        text_target = 0;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(text)) => {
+                if text_target != 0 {
+                    let value = text.unescape().map_err(xml_error)?;
+                    let target = match text_target {
+                        1 => &mut entry.href,
+                        2 => &mut entry.modified,
+                        _ => &mut entry.size_text,
+                    };
+                    append(target, &value)?;
+                }
+            }
+            Ok(Event::CData(text)) => {
+                if text_target != 0 {
+                    let value = std::str::from_utf8(&*text)
+                        .map_err(|_| Error::new("云端响应的 CDATA 不是有效 UTF-8。"))?;
+                    let target = match text_target {
+                        1 => &mut entry.href,
+                        2 => &mut entry.modified,
+                        _ => &mut entry.size_text,
+                    };
+                    append(target, value)?;
+                }
+            }
+            Ok(Event::DocType(_)) => {
+                return Err(Error::new("云端响应包含不允许的 XML 声明。"));
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => return Err(xml_error(error)),
+        }
+        buffer.clear();
+    }
+
+    if in_response || !root_seen || depth != 0 {
+        return Err(Error::new("云端响应不完整。"));
+    }
+    if overflow {
+        return Err(Error::new("云端存档数量超过上限。"));
+    }
+    files.sort_by(|left, right| match (left.timestamp, right.timestamp) {
+        (Some(left), Some(right)) => right.cmp(&left),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    });
+    files.truncate(max.min(MAX_LIST));
+    Ok(files)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const FOLDER: &str = "/dav/MH存档/MHGU";
-    const BASE: &str = "/dav/MH%E5%AD%98%E6%A1%A3/MHGU";
+    const GOOD: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>/dav/MH%E5%AD%98%E6%A1%A3/MHGU/</D:href>
+    <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>/dav/MH%E5%AD%98%E6%A1%A3/MHGU/old.zip</D:href>
+    <D:propstat><D:prop>
+      <D:getlastmodified>Sat, 01 Nov 2025 10:00:00 GMT</D:getlastmodified>
+      <D:getcontentlength>100</D:getcontentlength>
+      <D:resourcetype/>
+    </D:prop></D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>https://dav.jianguoyun.com/dav/MH%E5%AD%98%E6%A1%A3/MHGU/new%20save.zip</D:href>
+    <D:propstat><D:prop>
+      <D:getlastmodified>Sun, 29 Nov 2026 10:00:00 GMT</D:getlastmodified>
+      <D:getcontentlength>200</D:getcontentlength>
+      <D:resourcetype/>
+    </D:prop></D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>/dav/MH%E5%AD%98%E6%A1%A3/MHGU/a&amp;b.zip</D:href>
+    <D:propstat><D:prop><D:getcontentlength>300</D:getcontentlength></D:prop></D:propstat>
+  </D:response>
+</D:multistatus>"#;
 
-    fn response(href: &str, size: &str, modified: &str, extra: &str) -> String {
-        format!(
-            "<d:response><d:href>{href}</d:href><d:propstat><d:prop>\
-             <d:resourcetype>{extra}</d:resourcetype>\
-             <d:getcontentlength>{size}</d:getcontentlength>\
-             <d:getlastmodified>{modified}</d:getlastmodified>\
-             </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
-        )
-    }
-
-    fn document(inner: &str) -> Vec<u8> {
-        format!(
-            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
-             <d:multistatus xmlns:d=\"DAV:\">{inner}</d:multistatus>"
-        )
-        .into_bytes()
-    }
-
-    fn valid_document() -> Vec<u8> {
-        document(&format!(
-            "{}{}{}",
-            response(&format!("{BASE}/"), "", "", "<d:collection/>"),
-            response(
-                &format!("{BASE}/a.zip"),
-                "1234",
-                "Wed, 21 Oct 2015 07:28:00 GMT",
-                ""
-            ),
-            response(
-                &format!("{BASE}/b.zip"),
-                "99",
-                "Thu, 22 Oct 2015 07:28:00 GMT",
-                ""
-            ),
-        ))
+    fn names(files: &[RemoteFile]) -> Vec<&str> {
+        files.iter().map(|file| file.name.as_str()).collect()
     }
 
     #[test]
-    fn parses_entries_and_skips_folder() {
-        let entries = parse_listing(&valid_document(), FOLDER).unwrap();
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].name, "a.zip");
-        assert_eq!(entries[0].size, 1234);
-        assert_eq!(entries[1].name, "b.zip");
-        assert!(!entries[0].directory);
+    fn parses_files_newest_first_and_skips_the_collection() {
+        let files = parse_propfind(GOOD.as_bytes(), "MHGU", 10).unwrap();
+        assert_eq!(names(&files), vec!["new save.zip", "old.zip", "a&b.zip"]);
+        assert_eq!(files[0].size, 200);
+        assert_eq!(files[1].size, 100);
+        assert_eq!(files[2].size, 300);
+        assert_eq!(files[0].modified, "Sun, 29 Nov 2026 10:00:00 GMT");
     }
 
     #[test]
-    fn parses_utf8_href_and_directories() {
-        let xml = document(&response(
-            &format!("{BASE}/%E4%B8%AD%E6%96%87.zip"),
-            "7",
-            "Wed, 21 Oct 2015 07:28:00 GMT",
-            "",
-        ));
-        let entries = parse_listing(&xml, FOLDER).unwrap();
-        assert_eq!(entries[0].name, "中文.zip");
-        assert_eq!(entries[0].size, 7);
+    fn max_limits_the_returned_list() {
+        let files = parse_propfind(GOOD.as_bytes(), "MHGU", 1).unwrap();
+        assert_eq!(names(&files), vec!["new save.zip"]);
+        assert!(parse_propfind(GOOD.as_bytes(), "MHGU", 0).unwrap().is_empty());
     }
 
     #[test]
-    fn sorts_newest_first() {
-        let mut entries = parse_listing(&valid_document(), FOLDER).unwrap();
-        sort_newest_first(&mut entries);
-        assert_eq!(entries[0].name, "b.zip");
-        assert_eq!(entries[1].name, "a.zip");
+    fn other_origins_folders_and_nested_paths_are_skipped() {
+        let xml = r#"<multistatus xmlns="DAV:">
+          <response><href>https://evil.example/dav/MH%E5%AD%98%E6%A1%A3/MHGU/evil.zip</href></response>
+          <response><href>/dav/MH%E5%AD%98%E6%A1%A3/MHXX/other.zip</href></response>
+          <response><href>/dav/MH%E5%AD%98%E6%A1%A3/MHGU/%2e%2e/escape.zip</href></response>
+          <response><href>/dav/MH%E5%AD%98%E6%A1%A3/MHGU/sub/nested.zip</href></response>
+          <response><href>http://dav.jianguoyun.com/dav/MH%E5%AD%98%E6%A1%A3/MHGU/plain.zip</href></response>
+          <response><href>//dav.jianguoyun.com/dav/MH%E5%AD%98%E6%A1%A3/MHGU/relative.zip</href></response>
+          <response><href>relative.zip</href></response>
+          <response><href>/dav/MH%E5%AD%98%E6%A1%A3/MHGU/ok.zip</href></response>
+        </multistatus>"#;
+        let files = parse_propfind(xml.as_bytes(), "MHGU", 10).unwrap();
+        assert_eq!(names(&files), vec!["ok.zip"]);
     }
 
     #[test]
-    fn rejects_dtd_and_entities() {
-        for xml in [
-            b"<!DOCTYPE foo [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><d:multistatus xmlns:d=\"DAV:\"/>".to_vec(),
-            b"<d:multistatus xmlns:d=\"DAV:\"><!ENTITY x \"y\"/></d:multistatus>".to_vec(),
-        ] {
-            assert!(parse_listing(&xml, FOLDER).is_err());
-        }
+    fn invalid_percent_encoding_and_control_characters_are_skipped() {
+        let xml = r#"<multistatus>
+          <response><href>/dav/MH%E5%AD%98%E6%A1%A3/MHGU/%zz.zip</href></response>
+          <response><href>/dav/MH%E5%AD%98%E6%A1%A3/MHGU/%00.zip</href></response>
+          <response><href>/dav/MH%E5%AD%98%E6%A1%A3/MHGU/ok.zip</href></response>
+        </multistatus>"#;
+        let files = parse_propfind(xml.as_bytes(), "MHGU", 10).unwrap();
+        assert_eq!(names(&files), vec!["ok.zip"]);
     }
 
     #[test]
-    fn accepts_same_origin_absolute_hrefs() {
-        let xml = document(&response(
-            &format!("https://dav.jianguoyun.com{BASE}/x.zip"),
-            "1",
-            "",
-            "",
-        ));
-        let entries = parse_listing(&xml, FOLDER).unwrap();
-        assert_eq!(entries[0].name, "x.zip");
-
-        let xml = document(&response(
-            &format!("HTTPS://DAV.JIANGUOYUN.COM:443{BASE}/y.zip"),
-            "1",
-            "",
-            "",
-        ));
-        let entries = parse_listing(&xml, FOLDER).unwrap();
-        assert_eq!(entries[0].name, "y.zip");
+    fn explicit_default_https_port_is_the_same_origin() {
+        let xml = r#"<multistatus>
+          <response><href>https://dav.jianguoyun.com:443/dav/MH%E5%AD%98%E6%A1%A3/MHGU/port.zip</href></response>
+          <response><href>https://dav.jianguoyun.com:444/dav/MH%E5%AD%98%E6%A1%A3/MHGU/other.zip</href></response>
+        </multistatus>"#;
+        let files = parse_propfind(xml.as_bytes(), "MHGU", 10).unwrap();
+        assert_eq!(names(&files), vec!["port.zip"]);
     }
 
     #[test]
-    fn accepts_default_namespace() {
-        let xml = format!(
-            "<multistatus xmlns=\"DAV:\">\
-             <response><href>{BASE}/a.zip</href><propstat><prop>\
-             <resourcetype/><getcontentlength>1</getcontentlength>\
-             </prop><status>HTTP/1.1 200 OK</status></propstat></response>\
-             </multistatus>"
-        );
-        let entries = parse_listing(xml.as_bytes(), FOLDER).unwrap();
-        assert_eq!(entries[0].name, "a.zip");
+    fn entities_are_unescaped_in_text() {
+        let files = parse_propfind(GOOD.as_bytes(), "MHGU", 10).unwrap();
+        assert!(files.iter().any(|file| file.name == "a&b.zip"));
     }
 
     #[test]
-    fn rejects_bad_root_namespace() {
-        let xml = b"<multistatus><response/></multistatus>";
-        assert!(parse_listing(xml, FOLDER).is_err());
-        let xml = b"<x:multistatus xmlns:x=\"urn:other\"/>";
-        assert!(parse_listing(xml, FOLDER).is_err());
+    fn dtds_and_entity_declarations_are_rejected() {
+        let xml = br#"<!DOCTYPE x [<!ENTITY boom "boom">]><multistatus><response><href>x</href></response></multistatus>"#;
+        assert!(parse_propfind(xml, "MHGU", 10).unwrap_err().message().contains("声明"));
+        let xml = br#"<multistatus><!ENTITY boom "x"></multistatus>"#;
+        assert!(parse_propfind(xml, "MHGU", 10).unwrap_err().message().contains("声明"));
     }
 
     #[test]
-    fn rejects_href_outside_folder() {
-        let xml = document(&response(
-            "/dav/MH%E5%AD%98%E6%A1%A3/MHXX/x.zip",
-            "1",
-            "",
-            "",
-        ));
-        assert!(parse_listing(&xml, FOLDER).is_err());
+    fn nul_bytes_are_rejected() {
+        let xml = b"<multistatus>\0</multistatus>";
+        assert!(parse_propfind(xml, "MHGU", 10).unwrap_err().message().contains("NUL"));
     }
 
     #[test]
-    fn rejects_absolute_or_query_href() {
-        for href in [
-            "https://evil.example/dav/x.zip",
-            "//evil.example/dav/x.zip",
-            "/dav/x.zip?download=1",
-            "/dav/x.zip#fragment",
-            "%2e%2e/dav/x.zip",
-        ] {
-            let xml = document(&response(href, "1", "", ""));
-            assert!(parse_listing(&xml, FOLDER).is_err(), "{href}");
-        }
+    fn oversized_responses_are_rejected_before_parsing() {
+        let body = vec![b' '; MAX_XML + 1];
+        assert!(parse_propfind(&body, "MHGU", 10).unwrap_err().message().contains("过大"));
+        assert!(ensure_multistatus(&body).unwrap_err().message().contains("过大"));
     }
 
     #[test]
-    fn rejects_encoded_separator_and_traversal() {
-        for href in [
-            format!("{BASE}/%2e%2e/x.zip"),
-            format!("{BASE}/a%2Fb.zip"),
-            format!("{BASE}/a%5Cb.zip"),
-        ] {
-            let xml = document(&response(&href, "1", "", ""));
-            assert!(parse_listing(&xml, FOLDER).is_err(), "{href}");
-        }
+    fn malformed_or_unfinished_xml_is_rejected() {
+        assert!(parse_propfind(b"<multistatus><response>", "MHGU", 1).is_err());
+        assert!(parse_propfind(b"not xml", "MHGU", 1).is_err());
+        assert!(parse_propfind(b"<notmultistatus/>", "MHGU", 1).is_err());
     }
 
     #[test]
-    fn rejects_duplicate_entries() {
-        let entry = response(&format!("{BASE}/a.zip"), "1", "", "");
-        let xml = document(&format!("{entry}{entry}"));
-        assert!(parse_listing(&xml, FOLDER).is_err());
+    fn invalid_folder_is_rejected() {
+        assert!(parse_propfind(GOOD.as_bytes(), "OTHER", 1).is_err());
     }
 
     #[test]
-    fn rejects_missing_ok_propstat() {
-        let xml = document(&format!(
-            "<d:response><d:href>{BASE}/a.zip</d:href>\
-             <d:propstat><d:prop><d:getcontentlength>1</d:getcontentlength></d:prop>\
-             <d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response>"
-        ));
-        assert!(parse_listing(&xml, FOLDER).is_err());
+    fn ensure_multistatus_checks_the_root_element() {
+        ensure_multistatus(GOOD.as_bytes()).unwrap();
+        ensure_multistatus(b"<multistatus/>").unwrap();
+        assert!(ensure_multistatus(b"<html/>").is_err());
+        assert!(ensure_multistatus(b"<multistatus><response>").is_err());
+        assert!(ensure_multistatus(b"<multistatus></multistatus><extra/>").is_err());
     }
 
     #[test]
-    fn rejects_bad_size() {
-        let xml = document(&response(&format!("{BASE}/a.zip"), "-1", "", ""));
-        assert!(parse_listing(&xml, FOLDER).is_err());
-        let xml = document(&response(&format!("{BASE}/a.zip"), "not-a-number", "", ""));
-        assert!(parse_listing(&xml, FOLDER).is_err());
-    }
-
-    #[test]
-    fn rejects_too_many_responses() {
-        let entry = response(&format!("{BASE}/a.zip"), "1", "", "");
-        let mut inner = String::with_capacity(entry.len() * MAX_RESPONSES);
-        for _ in 0..MAX_RESPONSES {
-            inner.push_str(&entry);
-        }
-        assert!(parse_listing(&document(&inner), FOLDER).is_err());
-    }
-
-    #[test]
-    fn rejects_malformed_and_oversized_xml() {
-        assert!(parse_listing(b"<d:multistatus xmlns:d=\"DAV:\"", FOLDER).is_err());
-        assert!(parse_listing(&vec![b' '; MAX_LIST_XML + 1], FOLDER).is_err());
-    }
-
-    #[test]
-    fn filename_rules() {
-        assert!(check_filename("a.zip").is_ok());
-        assert!(check_filename("中文.zip").is_ok());
-        for name in ["", ".", "..", "a/b", "a\\b", "a\0b"] {
-            assert!(check_filename(name).is_err(), "{name:?}");
-        }
-    }
-
-    #[test]
-    fn percent_decoding_is_strict() {
-        assert_eq!(percent_decode("%E4%B8%AD").unwrap(), "中");
+    fn percent_decode_handles_utf8() {
         assert_eq!(percent_decode("a%20b").unwrap(), "a b");
-        assert!(percent_decode("%").is_err());
-        assert!(percent_decode("%zz").is_err());
-        assert!(percent_decode("%ff").is_err());
+        assert_eq!(percent_decode("%E6%A1%A3").unwrap(), "档");
+        assert!(percent_decode("%E6").is_none());
+        assert!(percent_decode("%zz").is_none());
+    }
+
+    #[test]
+    fn too_many_files_are_rejected() {
+        let mut xml = String::from("<multistatus>");
+        for index in 0..=MAX_LIST {
+            xml.push_str(&format!(
+                "<response><href>/dav/MH%E5%AD%98%E6%A1%A3/MHGU/{index}.zip</href></response>"
+            ));
+        }
+        xml.push_str("</multistatus>");
+        let error = parse_propfind(xml.as_bytes(), "MHGU", 10).unwrap_err();
+        assert!(error.message().contains("上限"), "{}", error.message());
     }
 }

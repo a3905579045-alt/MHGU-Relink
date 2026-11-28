@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // The portable save slot (runtime/save_layout.h). It is deliberately small: the game only needs one directory,
 // and the old layout is kept as-is so a failed migration can always fall back to it.
 #include "save_layout.h"

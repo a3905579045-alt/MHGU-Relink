@@ -1,4 +1,4 @@
-MHGU CLOUD Android integration 0.1
-Save conversion code adapted from MH Save Converter 1.8.1 / Alexander-Lancellott MHGU-MHXX Save Converter v1.1.0, GPL-3.0-or-later.
+MHGU-Relink cloud saves
+Independent MIT implementation. The save-format layout is compatible with the MHGU/MHXX save tools;
+no GPL-licensed source code is included in this feature.
 Networking: OkHttp 4.12.0 / Okio 3.6.0 / Kotlin 1.9.10, Apache-2.0.
-Integration source and build instructions accompany the test APK. No game code or keys are included in this feature.

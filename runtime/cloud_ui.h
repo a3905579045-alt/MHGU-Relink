@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // PC cloud saves: the native counterpart of Android's CloudActivity. See runtime/cloud.h for the Rust API.
 #pragma once
 #include <stdbool.h>

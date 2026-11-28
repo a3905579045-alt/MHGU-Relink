@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later. MHGU Relink cloud saves. */
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 MHGU-Relink contributors
 package io.github.mhsave;
 
 import java.io.ByteArrayInputStream;
@@ -6,17 +7,20 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashSet;
+import java.util.Comparator;
 import java.util.List;
-import java.util.Locale;
-import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
+import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilder;
 import javax.xml.parsers.DocumentBuilderFactory;
+import javax.xml.parsers.ParserConfigurationException;
 
 import okhttp3.Credentials;
 import okhttp3.HttpUrl;
@@ -25,6 +29,7 @@ import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
+import okhttp3.ResponseBody;
 
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
@@ -32,279 +37,380 @@ import org.w3c.dom.NodeList;
 import org.xml.sax.SAXException;
 
 /**
- * Minimal WebDAV client for Jianguo Yun (Nutstore), the storage used by the reference MHGU CLOUD app.
- * The server and the save folder are fixed; only the account and the app password come from the player.
- * All requests are plain HTTPS with Basic auth, redirects are refused so the credentials cannot be replayed
- * to another host, and every response body is capped.
+ * Minimal JianguoYun (坚果云) WebDAV client for cloud saves.
+ *
+ * <p>The server and the root folder are fixed; only {@code MHGU} or {@code MHXX} can be selected
+ * under it. Every request uses Basic auth, refuses redirects, asks for identity encoding and has a
+ * 15 s connect / 180 s overall limit. Responses are size-capped. Uploads use
+ * {@code If-None-Match: *} (never overwrite) and are read back for a byte comparison.</p>
+ *
+ * <p>This class is independent MIT code: XML, ZIP and WebDAV handling were written for
+ * MHGU-Relink. No credentials are ever logged.</p>
  */
 public final class WebDavClient {
-    public static final String SERVER = "https://dav.jianguoyun.com/dav/";
-    public static final String ROOT = "/MH存档";
-    public static final String MHGU = "MHGU";
-    private static final MediaType ZIP = MediaType.get("application/zip");
-    private static final MediaType XML = MediaType.get("application/xml; charset=utf-8");
+    public static final String BASE = "https://dav.jianguoyun.com/dav/";
+    public static final String ROOT = "MH存档";
+    public static final String FOLDER_MHGU = "MHGU";
+    public static final String FOLDER_MHXX = "MHXX";
+
+    private static final long CONNECT_SECONDS = 15;
+    private static final long CALL_SECONDS = 180;
+    private static final int MAX_DOWNLOAD = 16 * 1024 * 1024;
     private static final int MAX_XML = 2 * 1024 * 1024;
-    private static final int MAX_SMALL = 64 * 1024;
+    private static final int MAX_ITEMS = 500;
+    private static final Pattern DTD = Pattern.compile("<!\\s*(DOCTYPE|ENTITY)", Pattern.CASE_INSENSITIVE);
+    private static final MediaType XML = MediaType.parse("application/xml; charset=utf-8");
+    private static final MediaType ZIP = MediaType.parse("application/zip");
+    private static final String PROPFIND =
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+                    + "<d:propfind xmlns:d=\"DAV:\"><d:prop>"
+                    + "<d:displayname/><d:getcontentlength/><d:getlastmodified/>"
+                    + "<d:resourcetype/>"
+                    + "</d:prop></d:propfind>";
 
-    private final HttpUrl base;
-    private final String auth;
-    private final String folder;
-    private final OkHttpClient http = new OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(120, TimeUnit.SECONDS)
-            .writeTimeout(120, TimeUnit.SECONDS)
-            .callTimeout(180, TimeUnit.SECONDS)
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .build();
-
-    public WebDavClient(String user, String password, String root) throws IOException {
-        base = HttpUrl.get(SERVER);
-        if (user == null || user.trim().isEmpty() || user.contains(":") || password == null || password.isEmpty()) {
-            throw new IOException("enter the Jianguo Yun email and app password");
-        }
-        auth = Credentials.basic(user.trim(), password, StandardCharsets.UTF_8);
-        folder = path(root) + "/" + MHGU;
-    }
-
-    /** A cloud file or folder. */
+    /** One file in the cloud folder. */
     public static final class Item {
-        public final String name, path, modified;
+        public final String name;
+        public final String modified;
+        public final long modifiedAt;
         public final long size;
-        public final boolean directory;
 
-        Item(String name, String path, String modified, long size, boolean directory) {
+        Item(String name, String modified, long modifiedAt, long size) {
             this.name = name;
-            this.path = path;
             this.modified = modified;
+            this.modifiedAt = modifiedAt;
             this.size = size;
-            this.directory = directory;
         }
     }
 
-    private static final class Result {
-        final int code;
-        final byte[] data;
+    private final OkHttpClient http;
+    private final String authorization;
 
-        Result(int code, byte[] data) {
-            this.code = code;
-            this.data = data;
+    public WebDavClient(String user, String password) {
+        this.authorization = Credentials.basic(user == null ? "" : user,
+                password == null ? "" : password, StandardCharsets.UTF_8);
+        this.http = new OkHttpClient.Builder()
+                .connectTimeout(CONNECT_SECONDS, TimeUnit.SECONDS)
+                .readTimeout(CALL_SECONDS, TimeUnit.SECONDS)
+                .writeTimeout(CALL_SECONDS, TimeUnit.SECONDS)
+                .callTimeout(CALL_SECONDS, TimeUnit.SECONDS)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .build();
+    }
+
+    /** Checks the account with a Depth 0 PROPFIND on the WebDAV root. */
+    public void test() throws IOException {
+        HttpUrl url = HttpUrl.get(BASE);
+        Request request = request(url).method("PROPFIND",
+                RequestBody.create(PROPFIND, XML)).header("Depth", "0").build();
+        try (Response response = http.newCall(request).execute()) {
+            refuseRedirect(response);
+            if (response.code() == 207 || response.code() == 200) {
+                drain(response.body(), 64 * 1024);
+                return;
+            }
+            throw httpError("连接", response);
         }
     }
 
-    public List<Item> test() throws Exception {
-        return list("");
-    }
-
-    /** Lists the fixed MHGU folder (absent folder = empty list). */
-    public List<Item> archives() throws Exception {
-        List<Item> files = new ArrayList<>();
-        for (Item item : list(folder, true)) {
-            if (!item.directory && item.name.toLowerCase(Locale.ROOT).endsWith(".zip")) files.add(item);
+    /** Lists the files in {@code MHGU} or {@code MHXX}, newest first. */
+    public List<Item> list(String folder) throws IOException {
+        requireFolder(folder);
+        HttpUrl dir = folderUrl(folder);
+        Request request = request(dir).method("PROPFIND",
+                RequestBody.create(PROPFIND, XML)).header("Depth", "1").build();
+        try (Response response = http.newCall(request).execute()) {
+            refuseRedirect(response);
+            if (response.code() == 404) return Collections.emptyList();
+            if (response.code() != 207 && response.code() != 200) throw httpError("读取云端列表", response);
+            byte[] xml = readCapped(response.body(), MAX_XML);
+            return parseList(xml, dir);
         }
-        Collections.sort(files, (a, b) -> b.name.compareTo(a.name));
-        return files;
-    }
-
-    public byte[] download(Item item) throws Exception {
-        if (item == null || item.directory) throw new IOException("that cloud item is not a file");
-        filename(item.name);
-        Item expected = selected(item.name);
-        if (!expected.path.equals(item.path)) throw new IOException("the cloud path does not match the file name");
-        if (item.size > SaveArchive.MAX_ZIP) throw new IOException("the cloud ZIP is larger than 16 MB");
-        Result r = request("GET", url(expected.path, false), null, SaveArchive.MAX_ZIP);
-        success(r, 200);
-        return r.data;
     }
 
     /**
-     * Uploads a ZIP under {@code name}, creating the folders if needed. A same-named file is never replaced:
-     * it is checked with PROPFIND first and the PUT also sends If-None-Match. The stored bytes are then read
-     * back and compared before the upload is reported as done.
+     * Uploads {@code zip} as {@code name}. The file is never overwritten; after a successful PUT
+     * it is downloaded again and compared byte for byte.
      */
-    public String upload(String name, byte[] data) throws Exception {
-        filename(name);
-        if (data == null || data.length > SaveArchive.MAX_ZIP) throw new IOException("the ZIP is larger than 16 MB");
-        ensureDirectory();
-        Item item = selected(name);
-        for (Item old : list(folder)) {
-            if (old.name.equals(name)) throw new IOException("the cloud already has a file with that name; it is never overwritten");
+    public void upload(String folder, String name, byte[] zip) throws IOException {
+        requireFolder(folder);
+        requireName(name);
+        if (zip == null || zip.length == 0) throw new IOException("没有可上传的数据。");
+        if (zip.length > MAX_DOWNLOAD) throw new IOException("上传的数据太大（上限 " + MAX_DOWNLOAD + " 字节）。");
+        ensureFolder(folder);
+
+        HttpUrl target = fileUrl(folder, name);
+        Request put = request(target)
+                .header("If-None-Match", "*")
+                .put(RequestBody.create(zip, ZIP))
+                .build();
+        Response response = http.newCall(put).execute();
+        try {
+            refuseRedirect(response);
+            int code = response.code();
+            if (code == 412) throw new IOException("云端已有同名文件，未覆盖（HTTP 412）：" + name);
+            if (code < 200 || code >= 300) throw httpError("上传", response);
+        } finally {
+            response.close();
         }
-        Result r = request("PUT", url(item.path, false), data, MAX_SMALL, "If-None-Match", "*");
-        success(r, 201, 204);
-        if (!Arrays.equals(data, download(item))) {
-            throw new IOException("the upload was accepted but reads back differently; do not restore from it");
+
+        byte[] readBack = download(folder, name);
+        if (!Arrays.equals(readBack, zip)) {
+            throw new IOException("上传后的文件与本地不一致，请刷新列表确认，不要重复上传。");
         }
-        return item.path;
     }
 
-    /** Creates {@code /MH存档/MHGU} one level at a time, keeping any folder that already exists. */
-    public void ensureDirectory() throws Exception {
-        String parent = "";
-        for (String part : folder.split("/")) {
-            if (part.isEmpty()) continue;
-            boolean found = false;
-            for (Item item : list(parent)) {
-                if (item.name.equals(part)) {
-                    if (!item.directory) throw new IOException("a cloud file has the folder's name: " + part);
-                    found = true;
-                }
+    /** Downloads {@code name} with a 16 MiB cap. */
+    public byte[] download(String folder, String name) throws IOException {
+        requireFolder(folder);
+        requireName(name);
+        HttpUrl target = fileUrl(folder, name);
+        Request get = request(target).get().build();
+        try (Response response = http.newCall(get).execute()) {
+            refuseRedirect(response);
+            if (response.code() == 404) throw new IOException("云端没有这个文件（HTTP 404）：" + name);
+            if (response.code() != 200) throw httpError("下载", response);
+            return readCapped(response.body(), MAX_DOWNLOAD);
+        }
+    }
+
+    // ---- requests and URLs
+
+    private Request.Builder request(HttpUrl url) {
+        return new Request.Builder()
+                .url(url)
+                .header("Authorization", authorization)
+                .header("Accept-Encoding", "identity")
+                .header("User-Agent", "MHGU-Relink");
+    }
+
+    private static HttpUrl rootUrl() {
+        return HttpUrl.get(BASE + ROOT + "/");
+    }
+
+    private static HttpUrl folderUrl(String folder) {
+        return HttpUrl.get(BASE + ROOT + "/" + folder + "/");
+    }
+
+    private static HttpUrl fileUrl(String folder, String name) {
+        return folderUrl(folder).newBuilder().addPathSegment(name).build();
+    }
+
+    private void ensureFolder(String folder) throws IOException {
+        mkcol(rootUrl());
+        mkcol(folderUrl(folder));
+    }
+
+    private void mkcol(HttpUrl url) throws IOException {
+        Request request = request(url).method("MKCOL", RequestBody.create(new byte[0], null)).build();
+        try (Response response = http.newCall(request).execute()) {
+            refuseRedirect(response);
+            int code = response.code();
+            if (code == 200 || code == 201 || code == 204 || code == 405) return;
+            throw httpError("创建云端文件夹", response);
+        }
+    }
+
+    private static void requireFolder(String folder) throws IOException {
+        if (!FOLDER_MHGU.equals(folder) && !FOLDER_MHXX.equals(folder)) {
+            throw new IOException("云端子文件夹只能是 MHGU 或 MHXX。");
+        }
+    }
+
+    private static void requireName(String name) throws IOException {
+        if (name == null || name.isEmpty() || name.length() > 256) throw new IOException("文件名不正确。");
+        if (name.indexOf('/') >= 0 || name.indexOf('\\') >= 0 || name.indexOf('\0') >= 0
+                || name.indexOf(':') >= 0 || name.equals(".") || name.equals("..")) {
+            throw new IOException("文件名不安全：" + name);
+        }
+    }
+
+    private static void refuseRedirect(Response response) throws IOException {
+        if (response.isRedirect() || (response.code() >= 300 && response.code() < 400)) {
+            throw new IOException("服务器要求重定向，已拒绝（HTTP " + response.code() + "）。");
+        }
+    }
+
+    private IOException httpError(String action, Response response) {
+        int code = response.code();
+        String detail = "";
+        try {
+            detail = bodyText(response.body(), 2048);
+        } catch (Exception ignored) {
+            // (an unreadable error body is not important)
+        }
+        String message;
+        if (code == 401) message = "账号或密码不对（HTTP 401）。";
+        else if (code == 403) message = "服务器拒绝访问（HTTP 403）。";
+        else if (code == 404) message = "云端路径不存在（HTTP 404）。";
+        else if (code == 405) message = "服务器不接受这个操作（HTTP 405）。";
+        else if (code == 507) message = "云端空间不足（HTTP 507）。";
+        else message = action + "失败（HTTP " + code + "）。";
+        if (!detail.isEmpty()) message += " " + detail;
+        return new IOException(message);
+    }
+
+    // ---- response bodies
+
+    private static byte[] readCapped(ResponseBody body, int cap) throws IOException {
+        if (body == null) throw new IOException("服务器没有返回内容。");
+        long declared = body.contentLength();
+        if (declared > cap) throw new IOException("服务器返回的数据太大（上限 " + cap + " 字节）。");
+        ByteArrayOutputStream out = new ByteArrayOutputStream((int) Math.min(Math.max(declared, 0), cap));
+        byte[] buffer = new byte[1 << 16];
+        int total = 0;
+        try (InputStream in = body.byteStream()) {
+            int n;
+            while ((n = in.read(buffer)) > 0) {
+                total += n;
+                if (total > cap) throw new IOException("服务器返回的数据太大（上限 " + cap + " 字节）。");
+                out.write(buffer, 0, n);
             }
-            parent += "/" + part;
-            if (!found) {
-                Result r = request("MKCOL", url(parent, true), new byte[0], MAX_SMALL);
-                success(r, 201);
+        }
+        return out.toByteArray();
+    }
+
+    private static void drain(ResponseBody body, int cap) throws IOException {
+        if (body == null) return;
+        try (InputStream in = body.byteStream()) {
+            byte[] buffer = new byte[1 << 12];
+            int total = 0;
+            int n;
+            while ((n = in.read(buffer)) > 0) {
+                total += n;
+                if (total > cap) return;
             }
         }
     }
 
-    private Item selected(String name) throws IOException {
-        filename(name);
-        return new Item(name, folder + "/" + name, "", 0, false);
+    private static String bodyText(ResponseBody body, int cap) throws IOException {
+        if (body == null) return "";
+        try (InputStream in = body.byteStream()) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buffer = new byte[1024];
+            int total = 0;
+            int n;
+            while (total < cap && (n = in.read(buffer)) > 0) {
+                int keep = Math.min(n, cap - total);
+                out.write(buffer, 0, keep);
+                total += keep;
+            }
+            String text = new String(out.toByteArray(), StandardCharsets.UTF_8)
+                    .replaceAll("[\\p{Cntrl}&&[^\\n\\t]]", "").trim();
+            return text.length() > 300 ? text.substring(0, 300) : text;
+        }
     }
 
-    private List<Item> list(String path) throws Exception {
-        return list(path, false);
-    }
+    // ---- XML list parsing
 
-    private List<Item> list(String targetPath, boolean missingIsEmpty) throws Exception {
-        String xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
-                + "<d:propfind xmlns:d=\"DAV:\"><d:prop><d:resourcetype/><d:getcontentlength/>"
-                + "<d:getlastmodified/></d:prop></d:propfind>";
-        HttpUrl target = url(targetPath, true);
-        Result r = request("PROPFIND", target, xml.getBytes(StandardCharsets.UTF_8), MAX_XML, "Depth", "1");
-        if (r.code == 404 && missingIsEmpty) return new ArrayList<>();
-        success(r, 207);
-        String content = new String(r.data, StandardCharsets.UTF_8);
-        if (content.indexOf('\0') >= 0 || content.toUpperCase(Locale.ROOT).contains("<!DOCTYPE")
-                || content.toUpperCase(Locale.ROOT).contains("<!ENTITY")) {
-            throw new IOException("the cloud folder listing is not safe XML");
-        }
-        DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
-        factory.setNamespaceAware(true);
-        factory.setExpandEntityReferences(false);
-        DocumentBuilder builder = factory.newDocumentBuilder();
-        builder.setEntityResolver((publicId, systemId) -> {
-            throw new SAXException("External entity rejected");
-        });
-        Document doc = builder.parse(new ByteArrayInputStream(r.data));
-        if (!"multistatus".equals(doc.getDocumentElement().getLocalName())
-                || !"DAV:".equals(doc.getDocumentElement().getNamespaceURI())) {
-            throw new IOException("the cloud did not return a folder listing");
-        }
-        NodeList responses = doc.getElementsByTagNameNS("DAV:", "response");
-        if (responses.getLength() >= 750) {
-            throw new IOException("this cloud folder reached the listing limit; move old backups to another folder");
-        }
+    private static List<Item> parseList(byte[] xml, HttpUrl dir) throws IOException {
+        Document document = parseXml(xml);
+        NodeList responses = document.getElementsByTagNameNS("*", "response");
+        if (responses.getLength() == 0) responses = document.getElementsByTagName("response");
+
+        String folderPath = dir.encodedPath();
         List<Item> items = new ArrayList<>();
-        Set<String> seen = new HashSet<>();
-        String parent = target.uri().getPath();
-        for (int i = 0; i < responses.getLength(); i++) {
+        for (int i = 0; i < responses.getLength() && items.size() < MAX_ITEMS; i++) {
             Element response = (Element) responses.item(i);
-            HttpUrl href = target.resolve(text(response, "href"));
-            if (href == null || !href.scheme().equals(base.scheme()) || !href.host().equals(base.host())
-                    || href.port() != base.port() || href.query() != null || href.fragment() != null) {
-                throw new IOException("the cloud listing contains an unexpected address");
-            }
-            String decoded = href.uri().getPath();
-            if (decoded.equals(parent) || (decoded + "/").equals(parent)) continue;
-            if (!decoded.startsWith(parent)) throw new IOException("the cloud listing points outside the folder");
-            String name = decoded.substring(parent.length()).replaceAll("/$", "");
-            filename(name);
-            if (!seen.add(name)) throw new IOException("the cloud returned the same entry twice");
-            Element prop = null;
-            NodeList stats = response.getElementsByTagNameNS("DAV:", "propstat");
-            for (int j = 0; j < stats.getLength(); j++) {
-                Element ps = (Element) stats.item(j);
-                if (text(ps, "status").matches("HTTP/\\S+ 200(?: .*)?")) {
-                    NodeList props = ps.getElementsByTagNameNS("DAV:", "prop");
-                    if (props.getLength() > 0) prop = (Element) props.item(0);
-                }
-            }
-            if (prop == null) throw new IOException("part of the cloud folder could not be read; check its permissions");
-            String size = text(prop, "getcontentlength");
-            long length;
+            String href = text(response, "href");
+            if (href == null || href.trim().isEmpty()) continue;
+            HttpUrl resolved;
             try {
-                length = size.isEmpty() ? 0 : Long.parseLong(size);
-            } catch (NumberFormatException e) {
-                throw new IOException("the cloud returned an invalid file size", e);
+                resolved = dir.resolve(href.trim());
+            } catch (IllegalArgumentException e) {
+                continue;
             }
-            if (length < 0) throw new IOException("the cloud returned an invalid file size");
-            items.add(new Item(name, targetPath + "/" + name, text(prop, "getlastmodified"), length,
-                    prop.getElementsByTagNameNS("DAV:", "collection").getLength() > 0));
+            if (resolved == null) continue;
+            if (!resolved.scheme().equals(dir.scheme()) || !resolved.host().equals(dir.host())
+                    || resolved.port() != dir.port()) continue;
+            String path = resolved.encodedPath();
+            if (!path.startsWith(folderPath)) continue;
+            String rest = path.substring(folderPath.length());
+            if (rest.isEmpty() || rest.indexOf('/') >= 0) continue;  // the folder itself or a nested file
+            if (hasCollection(response)) continue;
+
+            List<String> segments = resolved.pathSegments();
+            if (segments.isEmpty()) continue;
+            String name = segments.get(segments.size() - 1);
+            if (name.isEmpty() || name.equals(".") || name.equals("..")) continue;
+            if (name.indexOf('/') >= 0 || name.indexOf('\\') >= 0 || name.indexOf('\0') >= 0) continue;
+
+            String modified = text(response, "getlastmodified");
+            long modifiedAt = parseDate(modified);
+            long size = parseLong(text(response, "getcontentlength"));
+            items.add(new Item(name, modified == null ? "" : modified, modifiedAt, size));
         }
+
+        items.sort(Comparator.comparingLong((Item item) -> item.modifiedAt).reversed()
+                .thenComparing(item -> item.name, String.CASE_INSENSITIVE_ORDER));
         return items;
     }
 
-    private Result request(String method, HttpUrl url, byte[] body, int limit, String... headers) throws Exception {
-        Request.Builder builder = new Request.Builder().url(url)
-                .header("Authorization", auth)
-                .header("Accept-Encoding", "identity");
-        for (int i = 0; i < headers.length; i += 2) builder.header(headers[i], headers[i + 1]);
-        RequestBody payload = body == null ? null : RequestBody.create(body, method.equals("PUT") ? ZIP : XML);
-        builder.method(method, payload);
-        try (Response response = http.newCall(builder.build()).execute()) {
-            int code = response.code();
-            if (code == 401) throw new IOException("wrong account or app password; use a Jianguo Yun app password");
-            if (code == 403) throw new IOException("Jianguo Yun refused access; check the app password's permissions");
-            if (code == 429) throw new IOException("too many requests; try again later");
-            if (code == 507) throw new IOException("the Jianguo Yun account has no space or traffic left");
-            if (code >= 300 && code < 400) throw new IOException("the cloud tried to redirect; the request was stopped");
-            if (response.body() == null) return new Result(code, new byte[0]);
-            if (response.body().contentLength() > limit) throw new IOException("the cloud response is too large");
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            try (InputStream in = response.body().byteStream()) {
-                byte[] buffer = new byte[32768];
-                int n;
-                while ((n = in.read(buffer)) != -1) {
-                    if (out.size() + n > limit) throw new IOException("the cloud response is too large");
-                    out.write(buffer, 0, n);
-                }
-            }
-            return new Result(code, out.toByteArray());
+    private static boolean hasCollection(Element response) {
+        NodeList collections = response.getElementsByTagNameNS("*", "collection");
+        if (collections.getLength() == 0) collections = response.getElementsByTagName("collection");
+        return collections.getLength() > 0;
+    }
+
+    private static String text(Element parent, String tag) {
+        NodeList nodes = parent.getElementsByTagNameNS("*", tag);
+        if (nodes.getLength() == 0) nodes = parent.getElementsByTagName(tag);
+        if (nodes.getLength() == 0) return null;
+        String value = nodes.item(0).getTextContent();
+        return value == null ? null : value.trim();
+    }
+
+    private static long parseDate(String value) {
+        if (value == null || value.isEmpty()) return 0;
+        try {
+            return ZonedDateTime.parse(value, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli();
+        } catch (RuntimeException e) {
+            return 0;
         }
     }
 
-    private static void success(Result r, int... accepted) throws IOException {
-        for (int code : accepted) if (code == r.code) return;
-        if (r.code == 412) throw new IOException("the cloud already has a file with that name; it is never overwritten");
-        throw new IOException("cloud request failed (HTTP " + r.code + "); check the network and the account quota");
-    }
-
-    private static String text(Element element, String name) {
-        NodeList nodes = element.getElementsByTagNameNS("DAV:", name);
-        return nodes.getLength() == 0 ? "" : nodes.item(0).getTextContent();
-    }
-
-    private static HttpUrl url(HttpUrl base, String path, boolean directory) {
-        HttpUrl.Builder builder = base.newBuilder();
-        for (String part : path.split("/")) if (!part.isEmpty()) builder.addPathSegment(part);
-        if (directory) builder.addPathSegment("");
-        return builder.build();
-    }
-
-    private HttpUrl url(String path, boolean directory) {
-        return url(base, path, directory);
-    }
-
-    /** Validates a cloud folder path: absolute, one normal path segment per part. */
-    static String path(String value) throws IOException {
-        if (value == null || value.trim().isEmpty()) throw new IOException("the cloud folder is empty");
-        String s = value.trim();
-        if (!s.startsWith("/")) throw new IOException("the cloud folder must start with /");
-        for (String part : s.split("/")) if (!part.isEmpty()) filename(part);
-        String normalized = s.replaceAll("/+", "/").replaceAll("/+$", "");
-        if (normalized.isEmpty() || normalized.equals("/")) throw new IOException("the cloud folder is invalid");
-        return normalized;
-    }
-
-    private static void filename(String name) throws IOException {
-        if (name == null || name.isEmpty() || name.equals(".") || name.equals("..")) {
-            throw new IOException("invalid cloud file name");
+    private static long parseLong(String value) {
+        if (value == null || value.isEmpty()) return 0;
+        try {
+            return Long.parseLong(value.trim());
+        } catch (NumberFormatException e) {
+            return 0;
         }
-        for (int i = 0; i < name.length(); i++) {
-            char c = name.charAt(i);
-            if (c < ' ' || c == 127 || c == '/' || c == '\\') throw new IOException("invalid cloud file name");
+    }
+
+    private static Document parseXml(byte[] xml) throws IOException {
+        if (xml == null || xml.length == 0) throw new IOException("云端返回的列表是空的。");
+        for (byte b : xml) if (b == 0) throw new IOException("云端列表包含 NUL，已拒绝。");
+        if (DTD.matcher(new String(xml, StandardCharsets.UTF_8)).find()) {
+            throw new IOException("云端列表包含 DTD/实体，已拒绝。");
+        }
+
+        DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
+        factory.setNamespaceAware(true);
+        factory.setXIncludeAware(false);
+        factory.setExpandEntityReferences(false);
+        setFeature(factory, XMLConstants.FEATURE_SECURE_PROCESSING, true);
+        setFeature(factory, "http://apache.org/xml/features/disallow-doctype-decl", true);
+        setFeature(factory, "http://xml.org/sax/features/external-general-entities", false);
+        setFeature(factory, "http://xml.org/sax/features/external-parameter-entities", false);
+        setFeature(factory, "http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
+
+        try {
+            DocumentBuilder builder = factory.newDocumentBuilder();
+            builder.setEntityResolver((publicId, systemId) -> new org.xml.sax.InputSource(new ByteArrayInputStream(new byte[0])));
+            return builder.parse(new ByteArrayInputStream(xml));
+        } catch (ParserConfigurationException | SAXException e) {
+            throw new IOException("云端列表的 XML 不正确，已拒绝。", e);
+        }
+    }
+
+    private static void setFeature(DocumentBuilderFactory factory, String feature, boolean value) {
+        try {
+            factory.setFeature(feature, value);
+        } catch (ParserConfigurationException ignored) {
+            // Android's parser does not know every Xerces feature; the explicit string checks above
+            // still reject DTDs and entities.
         }
     }
 }

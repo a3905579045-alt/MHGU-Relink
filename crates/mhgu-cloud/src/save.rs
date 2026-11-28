@@ -1,114 +1,197 @@
-//! Local `system` save validation and atomic replacement.
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 MHGU-Relink contributors
 
+//! Save sizes, markers, size-capped reads, and atomic replacement.
+
+use crate::{Error, Result};
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{Error, Result, MARKER, SAVE_SIZE};
+/// A Switch MHGU `system` file.
+pub const GU_SIZE: usize = 5_159_100;
+/// A 3DS MHXX `system` file.
+pub const XX_SIZE: usize = 4_726_152;
+/// Offset of the MHGU save marker.
+pub const GU_MARK_OFFSET: usize = 0x14;
+/// The bytes a valid MHGU save has at [`GU_MARK_OFFSET`].
+pub const GU_MARK: [u8; 4] = [0x74, 0xee, 0xb2, 0x36];
 
-/// Check the two invariants the PC port relies on: exact size and the MHGU
-/// marker at `+0x14`.
-pub fn validate(bytes: &[u8]) -> Result<()> {
-    if bytes.len() != SAVE_SIZE {
-        return Err(Error(format!(
-            "MHGU system 大小不符：应为 {SAVE_SIZE} 字节，实际为 {} 字节。",
-            bytes.len()
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Fail unless `data` is exactly one Switch MHGU save with the expected marker.
+pub fn validate_gu(data: &[u8]) -> Result<()> {
+    if data.len() != GU_SIZE {
+        return Err(Error::new(format!(
+            "存档大小不正确：MHGU 存档需要 {GU_SIZE} 字节，实际是 {} 字节。",
+            data.len()
         )));
     }
-    if bytes[0x14..0x18] != MARKER {
-        return Err(Error("MHGU 存档标识无效。".into()));
+    let marker = &data[GU_MARK_OFFSET..GU_MARK_OFFSET + GU_MARK.len()];
+    if marker != GU_MARK {
+        return Err(Error::new(
+            "存档标记不正确：偏移 0x14 处不是 74 ee b2 36，这不是 MHGU 存档。",
+        ));
     }
     Ok(())
 }
 
-/// Read and validate the game's live `system` file without trusting its length.
-pub fn read(path: &Path) -> Result<Vec<u8>> {
-    let meta = fs::metadata(path).map_err(|e| Error(format!("无法读取本地存档：{e}")))?;
-    if !meta.is_file() {
-        return Err(Error("本地存档路径不是文件。".into()));
-    }
-    if meta.len() != SAVE_SIZE as u64 {
-        return Err(Error(format!(
-            "MHGU system 大小不符：应为 {SAVE_SIZE} 字节，实际为 {} 字节。",
-            meta.len()
+/// Fail unless `data` is exactly one 3DS MHXX save. The 3DS format has no marker.
+pub fn validate_xx(data: &[u8]) -> Result<()> {
+    if data.len() != XX_SIZE {
+        return Err(Error::new(format!(
+            "存档大小不正确：MHXX 存档需要 {XX_SIZE} 字节，实际是 {} 字节。",
+            data.len()
         )));
     }
-    let data = fs::read(path).map_err(|e| Error(format!("无法读取本地存档：{e}")))?;
-    validate(&data)?;
+    Ok(())
+}
+
+fn read_sized(path: &Path, expected: usize, kind: &str) -> Result<Vec<u8>> {
+    let metadata = fs::metadata(path)
+        .map_err(|error| Error::new(format!("读取{kind}失败：{error}")))?;
+    if !metadata.is_file() {
+        return Err(Error::new(format!("{kind}不是普通文件。")));
+    }
+    if metadata.len() != expected as u64 {
+        return Err(Error::new(format!(
+            "{kind}大小不正确：需要 {expected} 字节，实际是 {} 字节。",
+            metadata.len()
+        )));
+    }
+    let file = File::open(path)
+        .map_err(|error| Error::new(format!("读取{kind}失败：{error}")))?;
+    let mut data = Vec::with_capacity(expected);
+    // Cap the read as well: the file could grow between metadata() and open().
+    file.take(expected as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(|error| Error::new(format!("读取{kind}失败：{error}")))?;
+    if data.len() != expected {
+        return Err(Error::new(format!(
+            "{kind}大小不正确：需要 {expected} 字节，实际是 {} 字节。",
+            data.len()
+        )));
+    }
     Ok(data)
 }
 
-fn part_path(path: &Path) -> PathBuf {
-    let mut os = path.as_os_str().to_os_string();
-    os.push(".part");
-    PathBuf::from(os)
+/// Read and validate a Switch MHGU save.
+pub fn read_gu(path: &Path) -> Result<Vec<u8>> {
+    let data = read_sized(path, GU_SIZE, "MHGU 存档")?;
+    validate_gu(&data)?;
+    Ok(data)
 }
 
-/// Replace `path` atomically. The new bytes are written to `<path>.part`,
-/// flushed to disk and then renamed over the old file. On any failure the
-/// previous file is left untouched (the `.part` file is removed).
-pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
-    validate(data)?;
-    if path.as_os_str().is_empty() {
-        return Err(Error("本地存档路径无效。".into()));
-    }
-    let part = part_path(path);
-    let outcome = write_part(&part, path, data);
-    if outcome.is_err() {
-        let _ = fs::remove_file(&part);
-    }
-    outcome
+/// Read and validate a 3DS MHXX save.
+pub fn read_xx(path: &Path) -> Result<Vec<u8>> {
+    let data = read_sized(path, XX_SIZE, "MHXX 模板")?;
+    validate_xx(&data)?;
+    Ok(data)
 }
 
-fn write_part(part: &Path, path: &Path, data: &[u8]) -> Result<()> {
-    if part.exists() {
-        fs::remove_file(part).map_err(|e| Error(format!("无法清理本地临时存档：{e}")))?;
+struct TempGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
     }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(part)
-        .map_err(|e| Error(format!("无法写入本地存档：{e}")))?;
+}
+
+fn create_temp(parent: &Path, target: &std::ffi::OsStr) -> std::io::Result<(File, PathBuf)> {
+    for _ in 0..128 {
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut name = OsString::from(".");
+        name.push(target);
+        name.push(format!(".tmp-{}-{counter}", std::process::id()));
+        let path = parent.join(name);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((file, path)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "无法创建唯一的临时文件",
+    ))
+}
+
+/// Replace `target` atomically with `data`: write a sibling temp file, fsync it, then
+/// rename over the target. On any failure the old target is left untouched.
+pub fn write_atomic(target: &Path, data: &[u8]) -> Result<()> {
+    let file_name = target
+        .file_name()
+        .ok_or_else(|| Error::new("存档目标路径无效。"))?;
+    let parent = match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    if !parent.is_dir() {
+        return Err(Error::new("存档目录不存在。"));
+    }
+
+    let (mut file, temp) = create_temp(parent, file_name)
+        .map_err(|error| Error::new(format!("创建临时存档失败：{error}")))?;
+    let guard = TempGuard { path: temp.clone(), armed: true };
     file.write_all(data)
-        .map_err(|e| Error(format!("无法写入本地存档：{e}")))?;
+        .map_err(|error| Error::new(format!("写入临时存档失败：{error}")))?;
     file.sync_all()
-        .map_err(|e| Error(format!("无法写入本地存档：{e}")))?;
+        .map_err(|error| Error::new(format!("同步临时存档失败：{error}")))?;
     drop(file);
 
-    replace(part, path).map_err(|e| Error(format!("无法替换本地存档：{e}")))?;
-    sync_parent(path);
+    replace_file(&temp, target)
+        .map_err(|error| Error::new(format!("替换存档失败：{error}")))?;
+    let mut guard = guard;
+    guard.armed = false;
+
+    // Make the rename durable. Not every filesystem allows fsync on a directory; the
+    // file itself was already synced, so a failure here must not claim the write failed.
+    #[cfg(unix)]
+    {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
     Ok(())
 }
 
+/// Write a validated MHGU save atomically. Validation happens before the temporary file
+/// is created, so a bad payload cannot disturb an existing target.
+pub fn write_atomic_gu(target: &Path, data: &[u8]) -> Result<()> {
+    validate_gu(data)?;
+    write_atomic(target, data)
+}
+
 #[cfg(not(windows))]
-fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
+fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
     fs::rename(from, to)
 }
 
 #[cfg(windows)]
-fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
+fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
-    }
 
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
     const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
 
-    let wide = |p: &Path| -> Vec<u16> {
-        p.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    };
-    let from: Vec<u16> = wide(from);
-    let to: Vec<u16> = wide(to);
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(existing: *const u16, new_name: *const u16, flags: u32) -> i32;
+    }
+
+    let existing: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let new_name: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
     let ok = unsafe {
         MoveFileExW(
-            from.as_ptr(),
-            to.as_ptr(),
+            existing.as_ptr(),
+            new_name.as_ptr(),
             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
         )
     };
@@ -119,87 +202,132 @@ fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-#[cfg(unix)]
-fn sync_parent(path: &Path) {
-    if let Some(parent) = path.parent() {
-        if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn sync_parent(_path: &Path) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    fn fake_save() -> Vec<u8> {
-        let mut data = vec![0u8; SAVE_SIZE];
-        data[0x14..0x18].copy_from_slice(&MARKER);
-        data[SAVE_SIZE - 1] = 0x5a;
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "mhgu-cloud-save-{}-{}",
+                std::process::id(),
+                DIR_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn gu(seed: u8) -> Vec<u8> {
+        let mut data: Vec<u8> = (0..GU_SIZE).map(|i| (i as u8).wrapping_add(seed)).collect();
+        data[GU_MARK_OFFSET..GU_MARK_OFFSET + 4].copy_from_slice(&GU_MARK);
         data
     }
 
-    fn temp_dir() -> PathBuf {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "mhgu-cloud-test-{}-{}-{n}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn xx() -> Vec<u8> {
+        (0..XX_SIZE).map(|i| (i as u8).wrapping_mul(3)).collect()
     }
 
     #[test]
-    fn rejects_bad_size() {
-        assert!(validate(&[]).is_err());
-        assert!(validate(&vec![0u8; SAVE_SIZE - 1]).is_err());
-        assert!(validate(&vec![0u8; SAVE_SIZE + 1]).is_err());
+    fn gu_requires_an_exact_size_and_marker() {
+        let mut data = gu(1);
+        validate_gu(&data).unwrap();
+        data[GU_MARK_OFFSET] ^= 1;
+        let error = validate_gu(&data).unwrap_err();
+        assert!(error.message().contains("标记"));
+        assert!(validate_gu(&data[..GU_SIZE - 1]).unwrap_err().message().contains("大小"));
     }
 
     #[test]
-    fn rejects_bad_marker() {
-        let mut data = fake_save();
-        data[0x14] ^= 0xff;
-        assert!(validate(&data).is_err());
+    fn xx_requires_an_exact_size() {
+        let data = xx();
+        validate_xx(&data).unwrap();
+        assert!(validate_xx(&data[..XX_SIZE - 1]).is_err());
+        assert!(validate_xx(&[0u8; 20]).is_err());
     }
 
     #[test]
-    fn accepts_valid_save() {
-        assert!(validate(&fake_save()).is_ok());
+    fn reads_are_size_capped_and_validated() {
+        let dir = TestDir::new();
+        let gu_path = dir.0.join("gu");
+        fs::write(&gu_path, gu(2)).unwrap();
+        assert_eq!(read_gu(&gu_path).unwrap().len(), GU_SIZE);
+
+        let short = dir.0.join("short");
+        fs::write(&short, vec![0u8; 10]).unwrap();
+        assert!(read_gu(&short).unwrap_err().message().contains("大小"));
+        assert!(read_gu(&dir.0.join("missing")).is_err());
+
+        let xx_path = dir.0.join("xx");
+        fs::write(&xx_path, xx()).unwrap();
+        assert_eq!(read_xx(&xx_path).unwrap().len(), XX_SIZE);
+        fs::write(&xx_path, vec![0u8; 10]).unwrap();
+        assert!(read_xx(&xx_path).unwrap_err().message().contains("大小"));
     }
 
     #[test]
-    fn atomic_write_replaces_file() {
-        let dir = temp_dir();
-        let path = dir.join("system");
-        fs::write(&path, b"old").unwrap();
-        let data = fake_save();
-        write_atomic(&path, &data).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), data);
-        assert!(!dir.join("system.part").exists());
-        fs::remove_dir_all(&dir).unwrap();
+    fn atomic_write_replaces_and_leaves_no_temp_file() {
+        let dir = TestDir::new();
+        let target = dir.0.join("system");
+        fs::write(&target, b"old").unwrap();
+        write_atomic(&target, b"new contents").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new contents");
+        let names: Vec<_> = fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![OsString::from("system")]);
     }
 
     #[test]
-    fn failed_write_leaves_existing_save_untouched() {
-        let dir = temp_dir();
-        let path = dir.join("system");
-        fs::write(&path, b"keep me").unwrap();
-        let mut bad = fake_save();
-        bad[0x14] = 0;
-        assert!(write_atomic(&path, &bad).is_err());
-        assert_eq!(fs::read(&path).unwrap(), b"keep me");
-        assert!(!dir.join("system.part").exists());
-        fs::remove_dir_all(&dir).unwrap();
+    fn validation_failure_leaves_the_existing_target_untouched() {
+        let dir = TestDir::new();
+        let target = dir.0.join("system");
+        let original = gu(3);
+        fs::write(&target, &original).unwrap();
+        let mut broken = original.clone();
+        broken[GU_MARK_OFFSET] = 0;
+        assert!(write_atomic_gu(&target, &broken).is_err());
+        assert_eq!(fs::read(&target).unwrap(), original);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_directory_target_is_not_damaged() {
+        let dir = TestDir::new();
+        let target = dir.0.join("system");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("keep"), b"keep").unwrap();
+        assert!(write_atomic(&target, b"payload").is_err());
+        assert!(target.is_dir());
+        assert_eq!(fs::read(target.join("keep")).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_missing_parent_directory_is_a_clear_error() {
+        let dir = TestDir::new();
+        let target = dir.0.join("missing").join("system");
+        let error = write_atomic(&target, b"payload").unwrap_err();
+        assert!(error.message().contains("目录"));
+    }
+
+    #[test]
+    fn atomic_gu_write_accepts_only_a_valid_save() {
+        let dir = TestDir::new();
+        let target = dir.0.join("system");
+        write_atomic_gu(&target, &gu(4)).unwrap();
+        assert_eq!(read_gu(&target).unwrap().len(), GU_SIZE);
     }
 }

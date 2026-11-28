@@ -1,306 +1,424 @@
-//! PC cloud saves for MHGU Relink.
-//!
-//! The network/TLS/ZIP work lives here; `runtime/cloud.h` is the C surface.
-//! Every exported function is blocking and never lets a panic cross the FFI
-//! boundary.
-//!
-//! The exported functions dereference caller-owned C pointers exactly as the
-//! header contract specifies, so they are inherently unsafe to Rust despite
-//! the `extern "C"` signature.
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 MHGU-Relink contributors
 
-mod dav;
-mod save;
-mod xml;
-mod zip;
+//! JianguoYun WebDAV cloud saves for MHGU Relink.
+//!
+//! This crate implements the small C surface declared in `runtime/cloud.h`: blocking
+//! connection tests, folder listing, upload with a read-back check, and download with
+//! validation before an atomic replace of the live save. It also owns the MHGU (Switch)
+//! and MHXX (3DS) save conversion, ZIP packing/extraction, and the WebDAV XML parser.
+//!
+//! Everything is written from the public save format description. No password is ever
+//! included in an error message or written to a log.
 
-use std::ffi::{c_char, c_int, CStr, CString};
+use std::ffi::{c_char, c_int, CStr};
 use std::fmt;
-use std::path::Path;
-use std::ptr;
 
-pub const SERVER: &str = "https://dav.jianguoyun.com/dav";
-pub const FOLDER: &str = "/MH存档/MHGU";
-pub(crate) const FOLDER_PATH: &str = "/dav/MH存档/MHGU";
-pub const SAVE_SIZE: usize = 5_159_100;
-pub const MAX_ZIP: usize = 16 * 1024 * 1024;
-pub const MARKER: [u8; 4] = [0x74, 0xee, 0xb2, 0x36];
+pub mod convert;
+pub mod dav;
+pub mod save;
+pub mod xml;
+pub mod zip;
 
-#[derive(Debug, Clone)]
-pub(crate) struct Error(String);
+/// Fixed WebDAV root. The folder argument selects one child collection.
+pub const DAV_ROOT: &str = "https://dav.jianguoyun.com/dav";
+/// Cloud folder for Switch saves.
+pub const FOLDER_GU: &str = "MHGU";
+/// Cloud folder for 3DS saves.
+pub const FOLDER_XX: &str = "MHXX";
+
+/// An error whose message is suitable for the C UI (Chinese, UTF-8, no credentials).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Error {
+    message: String,
+}
+
+impl Error {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self { message: message.into() }
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
 impl std::error::Error for Error {}
 
-pub(crate) type Result<T, E = Error> = std::result::Result<T, E>;
+pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-fn test_connection(user: &str, password: &str) -> Result<()> {
-    dav::Dav::new(user, password)?.test()
+/// Validate the folder argument and return its path relative to the WebDAV root.
+pub(crate) fn folder_path(folder: &str) -> Result<&'static str> {
+    match folder {
+        FOLDER_GU => Ok("/MH存档/MHGU"),
+        FOLDER_XX => Ok("/MH存档/MHXX"),
+        _ => Err(Error::new("云存档文件夹必须是 MHGU 或 MHXX。")),
+    }
 }
 
-fn list_archives(user: &str, password: &str, max: usize) -> Result<Vec<xml::Entry>> {
-    dav::Dav::new(user, password)?.list(max)
-}
+/// The C `CloudItem` from `runtime/cloud.h`: fixed-size UTF-8 fields, then the size.
+pub const CLOUD_NAME_MAX: usize = 256;
+pub const CLOUD_DATE_MAX: usize = 64;
 
-fn upload_save(user: &str, password: &str, save_path: &str, name: &str) -> Result<()> {
-    xml::check_filename(name)?;
-    let data = save::read(Path::new(save_path))?;
-    let archive = zip::pack_system(&data)?;
-    dav::Dav::new(user, password)?.upload(&archive, name)
-}
-
-fn download_save(user: &str, password: &str, remote_name: &str, save_path: &str) -> Result<()> {
-    xml::check_filename(remote_name)?;
-    let archive = dav::Dav::new(user, password)?.get(remote_name)?;
-    let data = zip::extract_system(&archive)?;
-    save::validate(&data)?;
-    save::write_atomic(Path::new(save_path), &data)
-}
-
-/// C layout from `runtime/cloud.h`.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct CloudItem {
-    pub name: [u8; 256],
-    pub modified: [u8; 64],
+    pub name: [u8; CLOUD_NAME_MAX],
+    pub modified: [u8; CLOUD_DATE_MAX],
     pub size: i64,
 }
 
-const _: () = assert!(std::mem::size_of::<CloudItem>() == 328);
-const _: () = assert!(std::mem::align_of::<CloudItem>() == 8);
+impl CloudItem {
+    fn empty() -> Self {
+        Self {
+            name: [0; CLOUD_NAME_MAX],
+            modified: [0; CLOUD_DATE_MAX],
+            size: 0,
+        }
+    }
 
-fn set_why(why: *mut c_char, why_size: usize, message: &str) {
+    fn fill(name: &str, modified: &str, size: i64) -> Self {
+        let mut item = Self::empty();
+        write_cfield(&mut item.name, name);
+        write_cfield(&mut item.modified, modified);
+        item.size = size;
+        item
+    }
+}
+
+/// Copy a UTF-8 string into a NUL-terminated C field, truncating on a character boundary.
+fn write_cfield(field: &mut [u8], text: &str) {
+    if field.is_empty() {
+        return;
+    }
+    let limit = field.len() - 1;
+    let raw = text.as_bytes();
+    let mut len = raw.len().min(limit);
+    while len > 0 && !text.is_char_boundary(len) {
+        len -= 1;
+    }
+    field[..len].copy_from_slice(&raw[..len]);
+    field[len..].fill(0);
+}
+
+unsafe fn read_arg(ptr: *const c_char, what: &str) -> Result<String> {
+    if ptr.is_null() {
+        return Err(Error::new(format!("缺少{what}。")));
+    }
+    match CStr::from_ptr(ptr).to_str() {
+        Ok(text) => Ok(text.to_owned()),
+        Err(_) => Err(Error::new(format!("{what}不是有效的 UTF-8。"))),
+    }
+}
+
+unsafe fn read_opt_arg(ptr: *const c_char, what: &str) -> Result<Option<String>> {
+    if ptr.is_null() {
+        Ok(None)
+    } else {
+        read_arg(ptr, what).map(Some)
+    }
+}
+
+unsafe fn write_why(why: *mut c_char, why_size: usize, message: &str) {
     if why.is_null() || why_size == 0 {
         return;
     }
-    let bytes = message.as_bytes();
-    let mut len = bytes.len().min(why_size - 1);
+    // The header promises a caller-owned buffer of why_size bytes. Cap the length we
+    // actually touch so a bogus huge value cannot overflow the pointer arithmetic.
+    let cap = why_size.min(1 << 20);
+    let buffer = std::slice::from_raw_parts_mut(why as *mut u8, cap);
+    let raw = message.as_bytes();
+    let mut len = raw.len().min(cap - 1);
     while len > 0 && !message.is_char_boundary(len) {
         len -= 1;
     }
-    unsafe {
-        let dst = why as *mut u8;
-        if len > 0 {
-            ptr::copy_nonoverlapping(bytes.as_ptr(), dst, len);
+    buffer[..len].copy_from_slice(&raw[..len]);
+    buffer[len..].fill(0);
+}
+
+/// Run an FFI body, converting both ordinary errors and panics into a Chinese `why`.
+unsafe fn ffi_call<T, F>(why: *mut c_char, why_size: usize, body: F) -> Result<T>
+where
+    F: FnOnce() -> Result<T>,
+{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => {
+            write_why(why, why_size, error.message());
+            Err(error)
         }
-        *dst.add(len) = 0;
-    }
-}
-
-fn finish(result: Result<()>, why: *mut c_char, why_size: usize) -> c_int {
-    match result {
-        Ok(()) => {
-            set_why(why, why_size, "");
-            0
-        }
-        Err(error) => {
-            set_why(why, why_size, &error.to_string());
-            -1
+        Err(_) => {
+            write_why(why, why_size, "云存档内部错误。");
+            Err(Error::new("云存档内部错误。"))
         }
     }
 }
 
-fn copy_text(dst: &mut [u8], value: &str) {
-    let bytes = value.as_bytes();
-    let mut len = bytes.len().min(dst.len().saturating_sub(1));
-    while len > 0 && !value.is_char_boundary(len) {
-        len -= 1;
-    }
-    dst[..len].copy_from_slice(&bytes[..len]);
-    dst[len] = 0;
-}
-
-/// # Safety
-/// `pointer` must be null or a valid NUL-terminated C string.
-unsafe fn cstr<'a>(pointer: *const c_char, what: &str) -> Result<&'a str> {
-    if pointer.is_null() {
-        return Err(Error(format!("{what}不能为空。")));
-    }
-    CStr::from_ptr(pointer)
-        .to_str()
-        .map_err(|_| Error(format!("{what}不是有效的 UTF-8 文本。")))
-}
-
-/// Test the JianguoYun account and application password.
+/// 0 on success, -1 on failure. Checks the account, then the WebDAV root with Depth 0.
 #[no_mangle]
-pub extern "C" fn cloud_test(
+pub unsafe extern "C" fn cloud_test(
     user: *const c_char,
     password: *const c_char,
     why: *mut c_char,
     why_size: usize,
 ) -> c_int {
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let user = unsafe { cstr(user, "坚果云账号") }?;
-        let password = unsafe { cstr(password, "应用密码") }?;
-        test_connection(user, password)
-    }));
-    finish(
-        outcome.unwrap_or_else(|_| Err(Error("云端操作发生内部错误。".into()))),
-        why,
-        why_size,
-    )
+    write_why(why, why_size, "");
+    let result = ffi_call(why, why_size, || {
+        let user = read_arg(user, "账号")?;
+        let password = read_arg(password, "应用密码")?;
+        dav::Cloud::new(&user, &password)?.test()
+    });
+    if result.is_ok() { 0 } else { -1 }
 }
 
-/// List `/MH存档/MHGU` newest first. `*count` receives the number written.
+/// 0 on success, -1 on failure. `count` receives the number of items written.
 #[no_mangle]
-pub extern "C" fn cloud_list(
+pub unsafe extern "C" fn cloud_list(
     user: *const c_char,
     password: *const c_char,
+    folder: *const c_char,
     items: *mut CloudItem,
     max: c_int,
     count: *mut c_int,
     why: *mut c_char,
     why_size: usize,
 ) -> c_int {
-    if !count.is_null() {
-        unsafe { *count = 0 };
-    }
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let user = unsafe { cstr(user, "坚果云账号") }?;
-        let password = unsafe { cstr(password, "应用密码") }?;
-        let max = max.max(0) as usize;
+    write_why(why, why_size, "");
+    let result = ffi_call(why, why_size, || {
+        if count.is_null() {
+            return Err(Error::new("缺少列表数量输出参数。"));
+        }
+        *count = 0;
+        if max < 0 {
+            return Err(Error::new("云端列表容量不能为负数。"));
+        }
+        let max = max as usize;
         if max > 0 && items.is_null() {
-            return Err(Error("云端列表缓冲区不能为空。".into()));
+            return Err(Error::new("缺少云端列表缓冲区。"));
         }
-        let entries = list_archives(user, password, max)?;
-        unsafe {
-            for (index, entry) in entries.iter().enumerate() {
-                let slot = &mut *items.add(index);
-                ptr::write_bytes(slot as *mut CloudItem, 0, 1);
-                copy_text(&mut slot.name, &entry.name);
-                copy_text(&mut slot.modified, &entry.modified);
-                slot.size = entry.size;
-            }
-            *count = entries.len() as c_int;
+        let user = read_arg(user, "账号")?;
+        let password = read_arg(password, "应用密码")?;
+        let folder = read_arg(folder, "云存档文件夹")?;
+        let files = dav::Cloud::new(&user, &password)?.list(&folder, max)?;
+        for (index, file) in files.iter().enumerate() {
+            *items.add(index) = CloudItem::fill(&file.name, &file.modified, file.size);
         }
+        *count = files.len() as c_int;
         Ok(())
-    }));
-    finish(
-        outcome.unwrap_or_else(|_| Err(Error("云端操作发生内部错误。".into()))),
-        why,
-        why_size,
-    )
+    });
+    if result.is_ok() { 0 } else { -1 }
 }
 
-/// Pack `save_path` (the live `system`) into a ZIP and upload it; never
-/// overwrites a same-named remote file.
+/// 0 on success, -1 on failure. Never overwrites a same-named cloud file.
 #[no_mangle]
-pub extern "C" fn cloud_upload(
+pub unsafe extern "C" fn cloud_upload(
     user: *const c_char,
     password: *const c_char,
+    folder: *const c_char,
     save_path: *const c_char,
+    template_path: *const c_char,
     name: *const c_char,
     why: *mut c_char,
     why_size: usize,
 ) -> c_int {
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let user = unsafe { cstr(user, "坚果云账号") }?;
-        let password = unsafe { cstr(password, "应用密码") }?;
-        let save_path = unsafe { cstr(save_path, "本地存档路径") }?;
-        let name = unsafe { cstr(name, "云端文件名") }?;
-        upload_save(user, password, save_path, name)
-    }));
-    finish(
-        outcome.unwrap_or_else(|_| Err(Error("云端操作发生内部错误。".into()))),
-        why,
-        why_size,
-    )
+    write_why(why, why_size, "");
+    let result = ffi_call(why, why_size, || {
+        let user = read_arg(user, "账号")?;
+        let password = read_arg(password, "应用密码")?;
+        let folder = read_arg(folder, "云存档文件夹")?;
+        let save_path = read_arg(save_path, "存档路径")?;
+        let template_path = read_opt_arg(template_path, "模板路径")?;
+        let name = read_arg(name, "云存档文件名")?;
+        let template = template_path.as_deref().filter(|path| !path.is_empty());
+        dav::Cloud::new(&user, &password)?.upload(
+            &folder,
+            std::path::Path::new(&save_path),
+            template.map(std::path::Path::new),
+            &name,
+        )
+    });
+    if result.is_ok() { 0 } else { -1 }
 }
 
-/// Download `remote_name`, validate the ZIP/system, and atomically replace
-/// `save_path`. The caller owns any backup.
+/// 0 on success, -1 on failure. The target is replaced atomically after validation.
 #[no_mangle]
-pub extern "C" fn cloud_download(
+pub unsafe extern "C" fn cloud_download(
     user: *const c_char,
     password: *const c_char,
+    folder: *const c_char,
     remote_name: *const c_char,
     save_path: *const c_char,
+    template_path: *const c_char,
     why: *mut c_char,
     why_size: usize,
 ) -> c_int {
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let user = unsafe { cstr(user, "坚果云账号") }?;
-        let password = unsafe { cstr(password, "应用密码") }?;
-        let remote_name = unsafe { cstr(remote_name, "云端文件名") }?;
-        let save_path = unsafe { cstr(save_path, "本地存档路径") }?;
-        download_save(user, password, remote_name, save_path)
-    }));
-    finish(
-        outcome.unwrap_or_else(|_| Err(Error("云端操作发生内部错误。".into()))),
-        why,
-        why_size,
-    )
+    write_why(why, why_size, "");
+    let result = ffi_call(why, why_size, || {
+        let user = read_arg(user, "账号")?;
+        let password = read_arg(password, "应用密码")?;
+        let folder = read_arg(folder, "云存档文件夹")?;
+        let remote_name = read_arg(remote_name, "云存档文件名")?;
+        let save_path = read_arg(save_path, "存档路径")?;
+        let template_path = read_opt_arg(template_path, "模板路径")?;
+        let template = template_path.as_deref().filter(|path| !path.is_empty());
+        dav::Cloud::new(&user, &password)?.download(
+            &folder,
+            &remote_name,
+            std::path::Path::new(&save_path),
+            template.map(std::path::Path::new),
+        )
+    });
+    if result.is_ok() { 0 } else { -1 }
 }
 
-/// Free a string allocated by this library.
+/// Reserved by the header. This crate never returns an allocated string, so there is
+/// nothing to release; the call is deliberately a no-op.
 #[no_mangle]
-pub extern "C" fn cloud_free(pointer: *mut c_char) {
-    if pointer.is_null() {
-        return;
-    }
-    unsafe {
-        drop(CString::from_raw(pointer));
-    }
-}
+pub extern "C" fn cloud_free(_p: *mut c_char) {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::mem::{offset_of, size_of};
 
     #[test]
-    fn why_is_nul_terminated_and_truncated_on_a_char_boundary() {
-        let mut buffer = [0xffu8; 8];
-        set_why(
-            buffer.as_mut_ptr() as *mut c_char,
-            buffer.len(),
-            "中文错误信息",
-        );
-        assert_eq!(&buffer[..6], "中文".as_bytes());
-        assert_eq!(buffer[6], 0);
+    fn cloud_item_matches_the_c_layout() {
+        assert_eq!(size_of::<CloudItem>(), 328);
+        assert_eq!(offset_of!(CloudItem, name), 0);
+        assert_eq!(offset_of!(CloudItem, modified), 256);
+        assert_eq!(offset_of!(CloudItem, size), 320);
     }
 
     #[test]
-    fn why_handles_null_and_zero_size() {
-        set_why(ptr::null_mut(), 10, "ignored");
-        let mut buffer = [0x7fu8; 4];
-        set_why(buffer.as_mut_ptr() as *mut c_char, 0, "ignored");
-        assert_eq!(buffer, [0x7f; 4]);
+    fn fields_are_utf8_safe_and_nul_terminated() {
+        let item = CloudItem::fill(&"档".repeat(200), "Sat, 29 Nov 2026 10:00:00 GMT", 42);
+        let name = unsafe { CStr::from_ptr(item.name.as_ptr() as *const c_char) }.to_str().unwrap();
+        assert!(item.name[255] == 0);
+        assert_eq!(name, "档".repeat(85));
+        let date = unsafe { CStr::from_ptr(item.modified.as_ptr() as *const c_char) }.to_str().unwrap();
+        assert_eq!(date, "Sat, 29 Nov 2026 10:00:00 GMT");
+        assert_eq!(item.size, 42);
     }
 
     #[test]
-    fn ffi_rejects_null_arguments_without_network() {
+    fn why_truncates_on_a_character_boundary_and_terminates() {
+        let mut buffer = [0x55u8; 8];
+        unsafe {
+            write_why(buffer.as_mut_ptr() as *mut c_char, buffer.len(), "内部错误信息");
+        }
+        assert_eq!(buffer[7], 0);
+        let text = unsafe { CStr::from_ptr(buffer.as_ptr() as *const c_char) }.to_str().unwrap();
+        assert_eq!(text, "内部");
+    }
+
+    #[test]
+    fn why_ignores_an_empty_or_null_buffer() {
+        unsafe {
+            write_why(std::ptr::null_mut(), 16, "x");
+            write_why([0u8; 4].as_mut_ptr() as *mut c_char, 0, "x");
+        }
+    }
+
+    #[test]
+    fn ffi_rejects_a_bad_folder_without_network() {
+        let folder = std::ffi::CString::new("NOPE").unwrap();
+        let user = std::ffi::CString::new("a").unwrap();
+        let pass = std::ffi::CString::new("b").unwrap();
+        let mut why = [0i8; 256];
+        let mut count = 0;
+        let mut items = [CloudItem::empty(); 1];
+        let rc = unsafe {
+            cloud_list(
+                user.as_ptr(),
+                pass.as_ptr(),
+                folder.as_ptr(),
+                items.as_mut_ptr(),
+                1,
+                &mut count,
+                why.as_mut_ptr(),
+                why.len(),
+            )
+        };
+        assert_eq!(rc, -1);
+        assert_eq!(count, 0);
+        let text = unsafe { CStr::from_ptr(why.as_ptr()) }.to_str().unwrap();
+        assert!(text.contains("MHGU") && text.contains("MHXX"));
+    }
+
+    #[test]
+    fn ffi_upload_rejects_a_missing_local_save() {
+        let user = std::ffi::CString::new("a").unwrap();
+        let pass = std::ffi::CString::new("b").unwrap();
+        let folder = std::ffi::CString::new("MHGU").unwrap();
+        let save = std::ffi::CString::new("/definitely/not/a/save").unwrap();
+        let name = std::ffi::CString::new("PC_MHGU.zip").unwrap();
+        let mut why = [0i8; 256];
+        let rc = unsafe {
+            cloud_upload(
+                user.as_ptr(),
+                pass.as_ptr(),
+                folder.as_ptr(),
+                save.as_ptr(),
+                std::ptr::null(),
+                name.as_ptr(),
+                why.as_mut_ptr(),
+                why.len(),
+            )
+        };
+        assert_eq!(rc, -1);
+        let text = unsafe { CStr::from_ptr(why.as_ptr()) }.to_str().unwrap();
+        assert!(text.contains("存档"));
+    }
+
+    #[test]
+    fn ffi_download_requires_a_template_for_mhxx() {
+        let user = std::ffi::CString::new("a").unwrap();
+        let pass = std::ffi::CString::new("b").unwrap();
+        let folder = std::ffi::CString::new("MHXX").unwrap();
+        let remote = std::ffi::CString::new("a.zip").unwrap();
+        let save = std::ffi::CString::new("/tmp/nope").unwrap();
+        let mut why = [0i8; 256];
+        let rc = unsafe {
+            cloud_download(
+                user.as_ptr(),
+                pass.as_ptr(),
+                folder.as_ptr(),
+                remote.as_ptr(),
+                save.as_ptr(),
+                std::ptr::null(),
+                why.as_mut_ptr(),
+                why.len(),
+            )
+        };
+        assert_eq!(rc, -1);
+        let text = unsafe { CStr::from_ptr(why.as_ptr()) }.to_str().unwrap();
+        assert!(text.contains("模板"));
+    }
+
+    #[test]
+    fn null_arguments_never_escape_as_a_panic() {
         let mut why = [0i8; 128];
-        let result = cloud_test(ptr::null(), ptr::null(), why.as_mut_ptr(), why.len());
-        assert_eq!(result, -1);
-        let message = unsafe { CStr::from_ptr(why.as_ptr()) }.to_str().unwrap();
-        assert!(message.contains("不能为空"));
-
-        let result = cloud_list(
-            ptr::null(),
-            ptr::null(),
-            ptr::null_mut(),
-            0,
-            ptr::null_mut(),
-            why.as_mut_ptr(),
-            why.len(),
-        );
-        assert_eq!(result, -1);
+        let rc = unsafe { cloud_test(std::ptr::null(), std::ptr::null(), why.as_mut_ptr(), why.len()) };
+        assert_eq!(rc, -1);
+        let rc = unsafe { cloud_list(std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null_mut(), 0, std::ptr::null_mut(), why.as_mut_ptr(), why.len()) };
+        assert_eq!(rc, -1);
+        cloud_free(std::ptr::null_mut());
     }
 
     #[test]
-    fn cloud_free_accepts_null() {
-        cloud_free(ptr::null_mut());
-    }
-
-    #[test]
-    fn cloud_item_layout_matches_the_header() {
-        assert_eq!(std::mem::size_of::<CloudItem>(), 256 + 64 + 8);
-        assert_eq!(std::mem::offset_of!(CloudItem, name), 0);
-        assert_eq!(std::mem::offset_of!(CloudItem, modified), 256);
-        assert_eq!(std::mem::offset_of!(CloudItem, size), 320);
+    fn empty_credentials_are_rejected_before_any_request() {
+        let user = std::ffi::CString::new("").unwrap();
+        let pass = std::ffi::CString::new("").unwrap();
+        let mut why = [0i8; 128];
+        let rc = unsafe { cloud_test(user.as_ptr(), pass.as_ptr(), why.as_mut_ptr(), why.len()) };
+        assert_eq!(rc, -1);
+        let text = unsafe { CStr::from_ptr(why.as_ptr()) }.to_str().unwrap();
+        assert!(text.contains("账号"));
     }
 }
