@@ -1,5 +1,5 @@
 // Standalone suyu-family room server (LDN rooms for suyu-family crossplay).
-// Usage: mhgu-roomsrv [-port 24872] [-name MHGU] [-password ""]
+// Usage: mhgu-roomsrv [-addr 0.0.0.0] [-port 24872] [-name MHGU] [-password ""]
 use mhgu_crossplay::roomsrv;
 
 fn arg(name: &str, default: &str) -> String {
@@ -8,11 +8,12 @@ fn arg(name: &str, default: &str) -> String {
 }
 
 fn main() {
+    let addr = arg("-addr", "0.0.0.0");
     let port: u16 = arg("-port", "24872").parse().unwrap_or(24872);
     let name = arg("-name", "MHGU");
     let pass = arg("-password", "");
-    if let Err(e) = roomsrv::start(port, &name, &pass, "MHGU Host") {
-        eprintln!("mhgu-roomsrv: cannot listen on 0.0.0.0:{port}: {e}");
+    if let Err(e) = roomsrv::start_at(&addr, port, &name, &pass, "MHGU Host") {
+        eprintln!("mhgu-roomsrv: cannot listen on {addr}:{port}: {e}");
         std::process::exit(1);
     }
     loop {

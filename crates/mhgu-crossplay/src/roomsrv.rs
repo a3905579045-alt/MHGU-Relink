@@ -346,10 +346,16 @@ fn room_loop(mut host: Host<UdpSocket>) {
 }
 
 pub fn start(port: u16, name: &str, password: &str, host_nick: &str) -> Result<(), String> {
+    start_at("0.0.0.0", port, name, password, host_nick)
+}
+
+/// Starts the room on a chosen IPv4 or IPv6 bind address. `[::]` serves IPv6; IPv4 clients need a
+/// dual-stack OS/socket, so keep the default when both families must connect.
+pub fn start_at(address: &str, port: u16, name: &str, password: &str, host_nick: &str) -> Result<(), String> {
     if SRV.lock().unwrap().up {
         return Ok(());
     }
-    let sock = UdpSocket::bind(("0.0.0.0", port)).map_err(|_| "the port may be in use".to_string())?;
+    let sock = UdpSocket::bind((address, port)).map_err(|_| "the port may be in use".to_string())?;
     let settings = HostSettings {
         peer_limit: MAX_MEMBERS + 1,
         channel_limit: 1,
