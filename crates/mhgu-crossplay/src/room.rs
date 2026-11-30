@@ -393,28 +393,42 @@ fn parse_addr(server: &str) -> Option<(String, u16)> {
     if t.is_empty() {
         return None;
     }
-    let (host, port) = match t.rfind(':') {
-        Some(i) if t[..i].find(':').is_none() => {
-            let p = t[i + 1..].parse::<u32>().ok();
-            match p {
-                Some(p) if (1..=65535).contains(&p) => (t[..i].to_string(), p as u16),
-                _ => (t.to_string(), DEFAULT_PORT),
+    // [IPv6]:port, [IPv6], host:port, IPv4:port. An unbracketed IPv6 literal has no unambiguous
+    // port separator, so it is accepted whole with the default port.
+    if let Some(rest) = t.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = &rest[..end];
+        let tail = &rest[end + 1..];
+        let port = if tail.is_empty() {
+            DEFAULT_PORT
+        } else if let Some(p) = tail.strip_prefix(':') {
+            match p.parse::<u32>() {
+                Ok(p) if (1..=65535).contains(&p) => p as u16,
+                _ => DEFAULT_PORT,
             }
-        }
+        } else {
+            DEFAULT_PORT
+        };
+        return Some((host.to_string(), port));
+    }
+    let (host, port) = match t.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') => match p.parse::<u32>() {
+            Ok(p) if (1..=65535).contains(&p) => (h.to_string(), p as u16),
+            _ => (t.to_string(), DEFAULT_PORT),
+        },
         _ => (t.to_string(), DEFAULT_PORT),
     };
     Some((host, port))
 }
 
 fn resolve_room_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
-    // `SocketAddr::from_str` only accepts literals. Resolve a host name the same way the rest of the
-    // network stack does; the room socket is IPv4, so prefer an IPv4 result if DNS offers both.
-    let mut addrs = (host, port)
+    // `SocketAddr::from_str` only accepts literals. Resolve host names and IPv6 literals through the
+    // system resolver; the caller binds the matching address family.
+    (host, port)
         .to_socket_addrs()
-        .map_err(|e| format!("room address not found: {e}"))?;
-    addrs
-        .find(SocketAddr::is_ipv4)
-        .ok_or_else(|| "room address has no IPv4 result".to_string())
+        .map_err(|e| format!("room address not found: {e}"))?
+        .next()
+        .ok_or_else(|| "room address has no usable result".to_string())
 }
 
 /// Joins the room at `server` (host[:port], default 24872). On success the fake address is returned.
@@ -422,7 +436,8 @@ pub fn join(server: &str, nick: &str, password: &str) -> Result<[u8; 4], String>
     leave();
     let (host, port) = parse_addr(server).ok_or("bad room address")?;
     let addr = resolve_room_addr(&host, port)?;
-    let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("could not create the client: {e}"))?;
+    let bind = if addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+    let sock = UdpSocket::bind(bind).map_err(|e| format!("could not create the client: {e}"))?;
     let settings = HostSettings {
         peer_limit: 1,
         channel_limit: 1,
@@ -518,12 +533,23 @@ pub fn leave() {
 
 #[cfg(test)]
 mod resolver_tests {
-    use super::resolve_room_addr;
+    use super::{parse_addr, resolve_room_addr};
 
     #[test]
-    fn resolves_a_host_name_to_ipv4() {
-        let addr = resolve_room_addr("localhost", 24872).expect("localhost resolves");
-        assert_eq!(addr.port(), 24872);
-        assert!(addr.is_ipv4());
+    fn parses_host_names_and_ipv6_literals() {
+        assert_eq!(parse_addr("room.example:24872"), Some(("room.example".into(), 24872)));
+        assert_eq!(parse_addr("room.example"), Some(("room.example".into(), 24872)));
+        assert_eq!(parse_addr("[2001:db8::1]:24873"), Some(("2001:db8::1".into(), 24873)));
+        assert_eq!(parse_addr("[2001:db8::1]"), Some(("2001:db8::1".into(), 24872)));
+        assert_eq!(parse_addr("::1"), Some(("::1".into(), 24872)));
+    }
+
+    #[test]
+    fn resolves_host_names_and_ipv6_literals() {
+        let v4 = resolve_room_addr("localhost", 24872).expect("localhost resolves");
+        assert_eq!(v4.port(), 24872);
+        let v6 = resolve_room_addr("::1", 24873).expect("IPv6 loopback resolves");
+        assert_eq!(v6.port(), 24873);
+        assert!(v6.is_ipv6());
     }
 }

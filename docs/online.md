@@ -199,7 +199,7 @@ Key 是**客户端**的概念：客户端把 `Key` 算成 16 字节房间
 |---|---|
 | `RyuServers` | `host[:port]` 列表，逗号分隔；`RyuHost` 开启时也会用本机服务器 |
 | `RyuHost` / `RyuPort` / `RyuPassword` | 本进程内嵌 RyuLdn 服务器（端口默认 30456）、大厅密码短语 |
-| `RoomServer` | suyu 房间服务器 `host[:port]`；`RoomHost` 开启时本机内嵌 |
+| `RoomServer` | suyu 房间服务器 `host[:port]` 或 `[IPv6]:port`；`RoomHost` 开启时本机内嵌 |
 | `RoomHost` / `RoomPort` / `RoomName` / `RoomPassword` | 本进程内嵌房间服务器（默认 24872）、房间名与密码 |
 
 行为与上游一致：

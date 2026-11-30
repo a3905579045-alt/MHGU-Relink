@@ -778,7 +778,7 @@ static inline const char *settings_text(int language, const char *english) {
         {"RoomName", "RoomName", "本机建立的房间名称，以及加入房间时使用的名称。默认：MHGU"},
         {"RoomPassword", "RoomPassword", "多人房间密码。留空允许无密码加入。所有玩家使用相同密码。"},
         {"RoomPort", "RoomPort", "本机多人房间服务器使用的端口。范围：1 到 65535。默认：24872"},
-        {"RoomServer", "RoomServer", "suyu 兼容的多人房间地址，格式为 主机[:端口]，默认端口 24872。留空表示不连接远程房间；也可开启「运行多人房间服务器」在本机建立房间。"},
+        {"RoomServer", "RoomServer", "suyu 兼容的多人房间地址，格式为 主机[:端口] 或 [IPv6]:端口，默认端口 24872。留空表示不连接远程房间；也可开启「运行多人房间服务器」在本机建立房间。"},
         {"RyuHost", "RyuHost", "在本机运行 RyuLdn 服务器，供 Ryujinx 玩家连接。其他玩家将 LDN 服务器设为本机地址和 RyuLdn 端口。互联网连接需端口转发或同一 VPN 网络。默认：关"},
         {"RyuPassword", "RyuPassword", "RyuLdn 大厅口令。留空为公开。私密组使用 Ryujinx- 加 8 位十六进制数字，每个客户端填写相同口令。"},
         {"RyuPort", "RyuPort", "本机 RyuLdn 服务器使用的 TCP 端口。范围：1 到 65535。默认：30456"},

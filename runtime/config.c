@@ -770,7 +770,7 @@ static const char DEFAULT_INI[] =
     "; Default: \n"
     "RyuPassword =\n"
     "\n"
-    "; suyu-compatible room server address, host[:port]. Default port: 24872. Empty uses no remote room; RoomHost can run one on this device.\n"
+    "; suyu-compatible room server address, host[:port] or [IPv6]:port. Default port: 24872. Empty uses no remote room; RoomHost can run one on this device.\n"
     "; Default: \n"
     "RoomServer =\n"
     "\n"
