@@ -125,16 +125,18 @@ fn parse_server(t: &str) -> Option<Server> {
     if t.is_empty() {
         return None;
     }
-    let colon = t.rfind(':');
-    let (host, port) = match colon {
-        Some(i) if t[..i].find(':').is_none() => {
-            let p = t[i + 1..].parse::<u32>().ok();
-            match p {
-                Some(p) if (1..=65535).contains(&p) => (t[..i].trim_end().to_string(), p as u16),
-                _ => (t.to_string(), DEFAULT_PORT),
-            }
-        }
-        _ => (t.to_string(), DEFAULT_PORT),
+    let (host, port) = if let Some(rest) = t.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let port = match rest[end + 1..].strip_prefix(':') {
+            Some(p) => p.parse().ok()?,
+            None if rest[end + 1..].is_empty() => DEFAULT_PORT,
+            None => return None,
+        };
+        (rest[..end].to_string(), port)
+    } else if let Some((host, p)) = t.rsplit_once(':').filter(|(h, _)| !h.contains(':')) {
+        (host.trim_end().to_string(), p.parse().ok()?)
+    } else {
+        (t.to_string(), DEFAULT_PORT)
     };
     if host.is_empty() {
         return None;
@@ -322,11 +324,16 @@ impl Conn {
 
 fn io_connect(sv: &Server) -> Option<TcpStream> {
     let addrs: Vec<SocketAddr> = (sv.host.as_str(), sv.port).to_socket_addrs().ok()?.collect();
-    let addr = addrs.into_iter().next()?;
-    let s = TcpStream::connect_timeout(&addr, Duration::from_millis(CONNECT_MS)).ok()?;
-    let _ = s.set_nodelay(true);
-    let _ = s.set_write_timeout(Some(Duration::from_millis(SEND_MS)));
-    Some(s)
+    // A dual-stack host name can resolve to IPv6 first while the server listens on IPv4 (or vice versa).
+    // Try every result; taking only the first made a working address look unreachable.
+    for addr in addrs {
+        if let Ok(s) = TcpStream::connect_timeout(&addr, Duration::from_millis(CONNECT_MS)) {
+            let _ = s.set_nodelay(true);
+            let _ = s.set_write_timeout(Some(Duration::from_millis(SEND_MS)));
+            return Some(s);
+        }
+    }
+    None
 }
 
 fn spawn_reader(c: &Arc<Conn>) {

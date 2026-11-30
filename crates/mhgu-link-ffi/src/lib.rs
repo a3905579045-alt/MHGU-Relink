@@ -9,7 +9,7 @@
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, CStr};
 use std::io::{self, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -1410,18 +1410,27 @@ fn station_udp_start(peer: SocketAddr, token: u32, relay: Option<(u32, u64)>, st
     with(|st| st.udp_thread = Some(handle));
 }
 
-/// "host[:port]" -> a socket address (the hub server's port defaults to 39510).
+/// "host[:port]" or "[IPv6]:port" -> a socket address (the hub server's port defaults to 39510).
 fn parse_server(text: &str) -> Option<SocketAddr> {
+    const DEFAULT_PORT: u16 = 39510;
     let t = text.trim();
     if t.is_empty() {
         return None;
     }
-    let with_port = if t.rfind(':').map(|i| t[i..].chars().skip(1).all(|c| c.is_ascii_digit())).unwrap_or(false) {
-        t.to_string()
+    let (host, port) = if let Some(rest) = t.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let port = match rest[end + 1..].strip_prefix(':') {
+            Some(p) => p.parse().ok()?,
+            None if rest[end + 1..].is_empty() => DEFAULT_PORT,
+            None => return None,
+        };
+        (&rest[..end], port)
+    } else if let Some((host, p)) = t.rsplit_once(':').filter(|(h, _)| !h.contains(':')) {
+        (host, p.parse().ok()?)
     } else {
-        format!("{t}:39510")
+        (t, DEFAULT_PORT)
     };
-    with_port.parse().ok()
+    (host, port).to_socket_addrs().ok()?.next()
 }
 
 /// Hosts through a hub server (`[Multiplayer] Server`): the server lists this hub for players with the
@@ -2276,6 +2285,15 @@ mod tests {
         let mut off = DirectState::new(false);
         assert!(!off.answer(a, 9, Instant::now(), "test"));
         assert!(!off.direct_from(a));
+    }
+
+    #[test]
+    fn server_addresses_accept_hosts_and_ipv6() {
+        let named = parse_server("localhost").expect("host name resolves");
+        assert_eq!(named.port(), 39510);
+        let v6 = parse_server("[::1]:39510").expect("IPv6 literal accepts a port");
+        assert_eq!(v6.port(), 39510);
+        assert!(v6.is_ipv6());
     }
 
     #[test]
