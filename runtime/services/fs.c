@@ -211,7 +211,8 @@ static bool fs_commit(HostFs *fs) {
 }
 
 // ------------------------------------------------------------------ save backups
-// [Save Backups] Backups: after each commit of save_0, its save files (system, system_backup) are copied to
+// [Save Backups] Backups: after each commit of the current save slot (Saves/ by default, save_0 when custom), its
+// save files (system, system_backup) are copied to
 // <backups>/<YYYY-MM-DD_HH-MM-SS>/, <backups> being BackupLocation or <save folder>/backups. A copy is made in
 // <name>.partial and renamed when complete, so a backup's folder always holds a whole save. The game saves in two
 // commits a second or so apart (system, then system_backup): the first one's backup is half a save, and the second
@@ -361,8 +362,11 @@ static void save_backup(const char *save) {
 }
 
 static bool is_main_save(const char *root) {
-    size_t n = strlen(root);
-    return n >= 7 && !strcmp(root + n - 7, "/save_0");
+    // The default layout moved save_0's contents into Saves/ (save_layout.c); save_0 is only the custom /
+    // MHGU_SAVE_DIR name. Compare the mounted root with the slot the game actually reads, not a literal suffix.
+    char slot[1200];
+    save_layout_slot("save_0", slot, sizeof slot);
+    return root && slot[0] && !strcmp(root, slot);
 }
 
 // Unmounted without a commit (or a commit that stopped): what was never committed goes away.
