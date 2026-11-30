@@ -4,7 +4,7 @@
 
 use rusty_enet::{Event, Host, HostSettings, Packet, PeerID};
 use std::collections::VecDeque;
-use std::net::UdpSocket;
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -406,11 +406,22 @@ fn parse_addr(server: &str) -> Option<(String, u16)> {
     Some((host, port))
 }
 
+fn resolve_room_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
+    // `SocketAddr::from_str` only accepts literals. Resolve a host name the same way the rest of the
+    // network stack does; the room socket is IPv4, so prefer an IPv4 result if DNS offers both.
+    let mut addrs = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("room address not found: {e}"))?;
+    addrs
+        .find(SocketAddr::is_ipv4)
+        .ok_or_else(|| "room address has no IPv4 result".to_string())
+}
+
 /// Joins the room at `server` (host[:port], default 24872). On success the fake address is returned.
 pub fn join(server: &str, nick: &str, password: &str) -> Result<[u8; 4], String> {
     leave();
     let (host, port) = parse_addr(server).ok_or("bad room address")?;
-    let addr = format!("{host}:{port}");
+    let addr = resolve_room_addr(&host, port)?;
     let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("could not create the client: {e}"))?;
     let settings = HostSettings {
         peer_limit: 1,
@@ -418,8 +429,7 @@ pub fn join(server: &str, nick: &str, password: &str) -> Result<[u8; 4], String>
         ..Default::default()
     };
     let mut h = Host::new(sock, settings).map_err(|_| "could not create the client".to_string())?;
-    let peer = h.connect(addr.parse().map_err(|_| "room address not found".to_string())?, 1, 0)
-        .map_err(|_| "could not connect".to_string())?;
+    let peer = h.connect(addr, 1, 0).map_err(|_| "could not connect".to_string())?;
     let id = peer.id();
     // Wait for the ENet connect.
     let end = Instant::now() + Duration::from_millis(CONNECT_MS);
@@ -504,4 +514,16 @@ pub fn leave() {
     s.joined = false;
     s.peer = None;
     s.queue.clear();
+}
+
+#[cfg(test)]
+mod resolver_tests {
+    use super::resolve_room_addr;
+
+    #[test]
+    fn resolves_a_host_name_to_ipv4() {
+        let addr = resolve_room_addr("localhost", 24872).expect("localhost resolves");
+        assert_eq!(addr.port(), 24872);
+        assert!(addr.is_ipv4());
+    }
 }
