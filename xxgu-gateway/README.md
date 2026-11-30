@@ -14,8 +14,10 @@
 - `citra-gateway/src/main.cpp`：`stat` 替代 `GetFileAttributesA`、`signal(SIGPIPE, SIG_IGN)`、
   `--allow-remote-listen` / `--allow-remote-room` / `--seconds 0`、`--max-clients` 限制 1..512、
   trace 平台字段按构建平台填写；
-- `room-client`：按 **suyu v0.0.4** 对齐房间线格式（见 PROTOCOL.md 第 3、5 节），
-  `JoinSuccess` 先到也能完成入厅；
+- `room-client`：按 **suyu v0.0.4** 对齐房间线格式（见 PROTOCOL.md 第 3、5 节）。
+  **有意保留 V333 的 `JoinSuccess` 先到等待逻辑**：本项目的 `mhgu-roomsrv` 先发
+  `JoinSuccess`、后发 `RoomInformation`；上游 V338 删除等待后会提前完成 join，导致 Citra
+  侧缺少房间信息而握手卡住。升级上游时不要覆盖这一点。
 - 新增 `Makefile`：只用生产单元 + vendored ENet + 系统 zstd；**不需要 Yuzu/Citra 上游源码**
   （上游测试程序才需要，未随本目录分发）。
 
