@@ -1,5 +1,13 @@
 # 更新日志
 
+## 未发布
+
+- **移除六格道具栏与快捷轮盘**：这两项是 0.3.5 加入的（移植自 MHGU-Xth 0.2.2-fix100），现在整体拿掉。`[Touch] MoveHUD` 只剩 `Off` / `On`（原生 HUD / 移位后的原生 HUD），默认 `Off`；原生 5 格道具条、道具栏左右滑动与箭头、鼠标滚轮翻格照旧。
+- **删除的代码**：`runtime/hle/custom_itembar.c`（六格条导航）、`hudbar.c` / `hudbar.h`（道具袋快照与使用队列）、`wheelmenu.c` / `wheelmenu.h`（＋菜单的轮盘入口）、`touch.cpp` 里的六格条 / 第六格快捷圈 / 八方向轮盘绘制与输入、布局编辑器里的 `hud_items` / `hud_shortcut` / `item_wheel` 控件、设置 → 触控的“配置快捷轮盘”页与 `MoveHUD` 的 Bar / Wheel / BarWheel 选项。
+- **一并删掉只服务它们的资源**：内置道具图标图集 `runtime/hud_icons.h`（约 11 MB 生成头文件）与道具名表 `runtime/hud_names.c` / `.h`，不再并入字体图集，可执行文件小约 2.5 MB。
+- **旧文件兼容**：`touch_wheel.txt`、`touch_shortcut.txt` 不再读取，可直接删除；旧触控布局里的 `hud_shortcut`、`item_wheel` 行会被忽略，其余控件按名称读取，位置不会错位。
+- 设置里“触控时的狩猎 HUD”的说明同步更新（中 / 英 / 西）。
+
 ## 0.3.9（2026-12-01）
 
 - **回滚到 0.3.6 基线**：代码回到 0.3.6，移除 0.3.7 / 0.3.8 的快捷轮盘与猎猫相关改动（Forge 轮盘层与上游轮盘资源、运行时原生轮盘、轮盘模式道具栏与触控 HUD 调整、猎猫支援行动越界修复、Overlay 防护等）。0.3.7 / 0.3.8 的构建视为撤回，请改用 0.3.6 或本版。

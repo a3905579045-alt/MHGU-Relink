@@ -10,9 +10,7 @@
 #include "camera_jitter.h"
 #include "gamelib.h"
 #include "hle.h"
-#include "hle/hudbar.h"
 #include "hle/itembar.h"
-#include "hle/wheelmenu.h"
 #include "encyclopedia.h"
 #include "hle/mousecam.h"
 #include "kernel.h"
@@ -111,8 +109,6 @@ static void boot(const char *root) {
     mousecam_init();  // (mouse look on the hunt camera's angles: runtime/hle/mousecam.c)
     { void bow_reticle_init(void); bow_reticle_init(); }  // (the bow's native direction guide while charging)
     itembar_init();  // (the mouse wheel on the item bar: runtime/hle/itembar.c)
-    hudbar_init();   // (the six-slot bar's pouch snapshot + use queue: runtime/hle/hudbar.c)
-    wheelmenu_init();  // (the + menu's Configure Shortcut Wheel row: runtime/hle/wheelmenu.c)
     { void menuptr_init(void); menuptr_init(); }  // (the mouse in the pause menu: runtime/hle/menuptr.c)
     { void prompts_init(void); prompts_init(); }  // (keyboard and mouse button prompts: runtime/hle/prompts.c)
     { void input_view_init(void); input_view_init(); }  // (game-action rebinding, with [Actions] Enable=1: runtime/hle/input_view.c)

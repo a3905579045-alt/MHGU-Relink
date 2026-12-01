@@ -12,10 +12,8 @@ enum { DISPLAY_WINDOWED, DISPLAY_FULLSCREEN, DISPLAY_BORDERLESS };
 enum { FACE_POSITION, FACE_LABEL };
 enum { COMBO_LENIENT, COMBO_STRICT };
 enum { TOUCH_AUTO, TOUCH_ON, TOUCH_OFF };  // [Touch] Controls (runtime/touch.cpp)
-// [Touch] MoveHUD: native HUD moved for touch, the port's six-slot item bar, the eight-direction shortcut wheel, or both.
-enum { HUD_OFF, HUD_ON, HUD_BAR, HUD_WHEEL, HUD_BAR_WHEEL };
-static inline int hud_has_bar(int mode) { return mode == HUD_BAR || mode == HUD_BAR_WHEEL; }
-static inline int hud_has_wheel(int mode) { return mode == HUD_WHEEL || mode == HUD_BAR_WHEEL; }
+// [Touch] MoveHUD: while the touch controls show, the native HUD moves out of the thumbs' way.
+enum { HUD_OFF, HUD_ON };
 enum { AUDIO_OUT_STEREO, AUDIO_OUT_51 };  // [Audio] Output (runtime/services/audio.c)
 enum { BATTERY_OFF, BATTERY_WITH_FPS, BATTERY_ALONE };  // [Performance] ShowBattery
 enum { MENU_CONFIRM_ORIGINAL, MENU_CONFIRM_SOUTH, MENU_CONFIRM_EAST };

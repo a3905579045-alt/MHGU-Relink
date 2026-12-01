@@ -4,7 +4,6 @@
 void settings_panel(bool *open);
 
 void settings_panel_request_close(void); // Thread-safe request; consumed by the game frame.
-void settings_panel_request_wheel(void); // Open at the shortcut wheel's item assignments (the + menu row).
 bool settings_panel_confirming(void);
 
 void settings_panel_before_frame(bool open); // Own navigation keys before ImGui NewFrame.

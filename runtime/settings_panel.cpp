@@ -19,10 +19,6 @@ extern "C" bool vk_low_memory_device(void);  // (nvn/vulkan/textures.c)
 #include "modorder.h"
 #include "net/net.h"
 #include "touch.h"
-extern "C" {
-#include "hle/hudbar.h"
-#include "hud_names.h"
-}
 #include "textinput.h"
 #include "imgui_internal.h"
 #include <SDL3/SDL.h>
@@ -46,7 +42,7 @@ extern "C" {
 
 namespace {
 enum class View { Main, Keyboard, CloseChanges, Exit, Restart, Reset, Move, Conflicts, KeyCapture, Keybinds, Actions, TouchButtons, TouchTemplates, TemplateDetail, TemplateChanges, TemplateOverwrite, ComboEdit, TouchIcons, TouchIconEdit,
-                  PadList, PadMap, Changelog, Wheel, Cloud };
+                  PadList, PadMap, Changelog, Cloud };
 enum class Command { None, Save };
 struct Row {
     std::string id, title, value;
@@ -138,7 +134,7 @@ struct State {
     Drag drag;
     bool capture_from_actions = false;  // the keybind or chat key is being chosen from the Game actions screen (Keys)
 } s;
-std::atomic<bool> request_exit, request_back, request_wheel, request_edit, is_dirty, is_confirming, is_capturing, capture_mouse, capture_wheel,
+std::atomic<bool> request_exit, request_back, request_edit, is_dirty, is_confirming, is_capturing, capture_mouse, capture_wheel,
     capture_pointing, capture_pad;
 struct TouchTemplateTab {
     std::string names[TOUCH_TEMPLATE_COUNT], name, notice;
@@ -2944,18 +2940,15 @@ void touch_rows(std::vector<Row> &r) {
     Config &c = s.draft;
     add_choice(r, "touch", "Touch controls", c.touch_controls, {tr("Auto"), tr("On"), tr("Off")},
                [](int v) { c.touch_controls = v; }, ini("Controls"));
-    add_choice(r, "touch.hud", "Hunt HUD for touch", c.touch_hud,
-               {tr("Native"), tr("Moved"), tr("6-slot bar"), tr("Item wheel"), tr("6-slot bar + wheel")},
+    add_choice(r, "touch.hud", "Hunt HUD for touch", c.touch_hud, {tr("Native"), tr("Moved")},
                [](int v) { c.touch_hud = v; }, ini("MoveHUD"));
-    r.back().help = tr("Native leaves the game's HUD in place. Moved shifts it away from your thumbs, keeping the game's 5-slot strip. The 6-slot bar draws the port's own item strip with icons, names, counts and a sixth shortcut slot; the native strip is hidden. The item wheel adds an eight-direction wheel (hold a direction to use, tap its centre to turn the page); configure its items from the game's + menu. The last choice enables both.");
+    r.back().help = tr("Native leaves the game's HUD in place. Moved shifts it away from your thumbs: the status to the left edge, the item bar to the bottom middle, the Hunter Arts and the target camera to the top right.");
     add_bool(r, "touch.floating", "Floating left stick", &c.touch_floating, ini("FloatingStick"));
     r.back().help = tr("On: the left stick appears where your finger lands. Off: it stays at the saved position. The stick moves the hunter, never the camera. Automatic running uses its separate switch.");
     add_bool(r, "touch.auto_r", "Full stick automatically runs", &c.touch_auto_r, ini("AutoR"));
     r.back().help = tr("On: with the weapon sheathed, slide the fixed or floating movement stick past its rim to hold the game's native R and run, when the game allows running. The hold starts at 1.60x the radius and stays until 1.45x; with the weapon drawn it does not trigger, so R never becomes a guard or attack. Manual R, combos and a controller's R work as before. Default: Off.");
     action(r, "touch.buttons", tr("Buttons on the screen"), []() { push(View::TouchButtons, "tb.0"); });
     r.back().help = tr("Choose visible buttons and six combinations. Item and ammo arrows never turn the camera when dragged. Independent ammo arrows are available only during quests with a bow or bowgun; move and resize them in the layout editor.");
-    action(r, "touch.wheel", tr("Configure shortcut wheel"), []() { push(View::Wheel, "wheel.page"); });
-    r.back().help = tr("Assign an item to each of the wheel's three pages and eight directions. The game's + menu also opens this page.");
     number(r, "touch.camera", tr("Touch camera speed"), &c.touch_camera, lo("CameraSpeed"), hi("CameraSpeed"), .05f, ini("CameraSpeed"));
     number(r, "touch.opacity", tr("Touch controls opacity"), &c.touch_opacity, lo("Opacity"), hi("Opacity"), .05f, ini("Opacity"));
 #ifdef __ANDROID__
@@ -3430,89 +3423,6 @@ void touch_button_rows(std::vector<Row> &r) {
     action(r, "tb.back", tr("Back"), []() { pop(); });
 }
 
-static char wheel_search[64];
-
-static bool wheel_name_has(const char *name, const char *needle) {
-    if (!needle[0]) return true;
-    size_t n = strlen(needle);
-    for (const char *p = name; *p; ++p) {
-        size_t i = 0;
-        while (i < n) {
-            char a = p[i], b = needle[i];
-            if (!a) break;
-            if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
-            if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
-            if (a != b) break;
-            ++i;
-        }
-        if (i == n) return true;
-    }
-    return false;
-}
-
-void wheel_rows(std::vector<Row> &r) {
-    uint16_t items[3][8];
-    int page = 0;
-    touch_wheel_config(items, &page);
-    header(r, "wheel.head", tr("Shortcut wheel"));
-    add_choice(r, "wheel.page", tr("Page"), page, {"1", "2", "3"}, [](int v) { touch_wheel_set_page(v); });
-    r.back().help = tr("The wheel has three pages of eight directions. This page's assignments are below.");
-    action(r, "wheel.search", tr("Search all items"), []() {
-        keyboard(tr("Search all items"), wheel_search, sizeof wheel_search - 1,
-                 [](const std::string &typed, std::string &) {
-                     snprintf(wheel_search, sizeof wheel_search, "%s", typed.c_str());
-                     return true;
-                 });
-    });
-    r.back().value = wheel_search[0] ? wheel_search : tr("Pouch only");
-    r.back().help = tr("Type part of an item's name to search every item, not only the pouch. Empty: the pouch's items.");
-    if (wheel_search[0])
-        action(r, "wheel.search.clear", tr("Clear search"), []() { wheel_search[0] = 0; });
-    static const char *const dirs[8] = {
-        "Up", "Upper right", "Right", "Lower right", "Down", "Lower left", "Left", "Upper left"
-    };
-    static int all[6000];
-    static int all_n = -1;
-    if (all_n < 0) all_n = hud_name_ids(all, 6000);
-    for (int d = 0; d < 8; d++) {
-        const uint16_t current = items[page][d];
-        std::vector<int> ids{0};
-        std::vector<std::string> names{tr("Empty")};
-        auto add = [&](int id) {
-            if (!id || std::find(ids.begin(), ids.end(), id) != ids.end()) return;
-            const char *name = hud_name_lookup(id);
-            char fallback[48];
-            if (!name) { snprintf(fallback, sizeof fallback, tr("Item %d"), id); name = fallback; }
-            ids.push_back(id);
-            names.push_back(name);
-        };
-        add(current);
-        if (wheel_search[0]) {
-            for (int i = 0; i < all_n && ids.size() < 151; i++) {
-                const char *name = hud_name_lookup(all[i]);
-                if (name && wheel_name_has(name, wheel_search)) add(all[i]);
-            }
-        } else {
-            HudSlot snap[HUDBAR_SLOTS];
-            const int n = hudbar_copy(snap, HUDBAR_SLOTS);
-            for (int i = 0; i < n && ids.size() < 96; i++) add(snap[i].id);
-        }
-        int selected = 0;
-        for (int i = 0; i < (int)ids.size(); i++)
-            if (ids[i] == current) selected = i;
-        const std::string id = "wheel.dir" + std::to_string(d);
-        add_choice(r, id.c_str(), tr(dirs[d]), selected, names,
-                   [page, d, ids](int v) { touch_wheel_assign(page, d, (uint16_t)ids[v]); });
-        if (d == 0)
-            r.back().help = tr("Pick an item from the pouch, or search all items above. Empty leaves the direction unused. Changes are saved at once.");
-    }
-    action(r, "wheel.clear", tr("Clear this page"), [page]() {
-        for (int d = 0; d < 8; d++) touch_wheel_assign(page, d, 0);
-    });
-    r.back().help = tr("Changes are saved at once to touch_wheel.txt.");
-    action(r, "wheel.back", tr("Back"), []() { pop(); });
-}
-
 void touch_template_rows(std::vector<Row> &r) {
     for (int i = 0; i < TOUCH_TEMPLATE_COUNT; i++) {
         action(r, "tp." + std::to_string(i), fmt("Template %d/40: %s", i + 1,
@@ -3746,7 +3656,6 @@ std::vector<Row> rows_for_view(bool *open) {
         return main_rows();
     std::vector<Row> r;
     if (s.view == View::Cloud) return r;  // (drawn as widgets in the list child, not rows)
-    if (s.view == View::Wheel) { wheel_rows(r); return r; }
     if (s.view == View::TouchButtons) { touch_button_rows(r); return r; }
     if (s.view == View::TouchTemplates) { touch_template_rows(r); return r; }
     if (s.view == View::TemplateDetail) { touch_template_detail_rows(r); return r; }
@@ -4627,7 +4536,6 @@ std::string view_title() {
                     : s.view == View::ComboEdit  ? "Combined button"
                     : s.view == View::PadList    ? "Map a controller"
                     : s.view == View::PadMap     ? "Map a controller"
-                    : s.view == View::Wheel      ? "Shortcut wheel"
                     : s.view == View::KeyCapture ? "Press the key for chat (Esc: cancel)"
                                                  : "Unsaved changes");
 }
@@ -5116,7 +5024,6 @@ void report(bool *open) {
 
 void settings_panel_request_close() { request_exit.store(true); }
 void settings_panel_request_back() { request_back.store(true); }
-void settings_panel_request_wheel() { request_wheel.store(true); }
 bool settings_panel_take_forge() {
     bool was = forge_requested;
     forge_requested = false;
@@ -5206,7 +5113,7 @@ void settings_panel(bool *open) {
         s.draft = s.saved = config_editable();
         s.aspect_custom = false;
         s.editing = true;
-        s.view = request_wheel.exchange(false) ? View::Wheel : View::Main;
+        s.view = View::Main;
         s.sub = -1;
         if (s.tab < 0 || s.tab >= NAV_PAGES) s.tab = 1;
         s.origins.clear();
