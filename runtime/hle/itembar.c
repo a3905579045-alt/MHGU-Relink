@@ -20,7 +20,6 @@
 #include <pthread.h>
 
 #include "../hle.h"
-#include "../config.h"
 #include "itembar.h"
 #include "mousecam.h"
 
@@ -151,7 +150,6 @@ static void turn(Cpu *c, uint32_t pl, const Bar *b) {
 
 static void item_bar(Cpu *c) {
     uint32_t pl = c->r[0];
-    uint32_t cvt = sane(pl) ? LD32(pl) : 0;
     fnhook_call_original(c, FN_ITEM_BAR);
     if (pl == weapon_hunter()) {
         mousecam_bow_charge_tick(c);

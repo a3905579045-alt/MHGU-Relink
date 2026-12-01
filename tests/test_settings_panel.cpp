@@ -31,16 +31,6 @@ extern "C" int host_input_sw_sources(int, int, int *, int) { return 0; }
 extern "C" int host_input_held(int *, int) { return 0; }
 extern "C" bool input_view_dash_zr(void) { return false; }
 extern "C" void input_view_apply(void) {}  // (the game side of the action layer: nothing to hook here)
-// The + menu's wheel page (runtime/settings_panel.cpp): no pouch or touch state in this host test.
-extern "C" int hudbar_copy(void *, int) { return 0; }
-extern "C" const char *hud_name_lookup(int) { return nullptr; }
-extern "C" int hud_name_ids(int *, int) { return 0; }
-extern "C" void touch_wheel_config(uint16_t items[3][8], int *page) {
-    if (items) memset(items, 0, sizeof(uint16_t) * 24);
-    if (page) *page = 0;
-}
-extern "C" void touch_wheel_assign(int, int, uint16_t) {}
-extern "C" void touch_wheel_set_page(int) {}
 extern "C" void encyclopedia_show(void) {}
 static int import_requested;
 static const char *picked_folder;  // (what the folder picker "chose": ui_take_picked_folder hands it out once)

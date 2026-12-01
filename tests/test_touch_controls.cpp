@@ -184,14 +184,6 @@ void mousecam_bow_drag_reset(void) {
 void itembar_scroll(int dir) { item_steps.push_back(dir); }
 void itembar_touch_scroll(int dir) { item_steps.push_back(dir); touch_item_pending=dir>0?1:-1; }
 void itembar_touch_cancel(void) { touch_item_pending=0; }
-// The six-slot bar's snapshot/use queue and icon atlas: no game memory in this host test.
-int hudbar_copy(HudSlot *,int) { return 0; }
-int hudbar_window(int *out,int max) { for(int i=0;i<max&&i<5;i++) out[i]=-1; return max<5?max:5; }
-void hudbar_use_slot(int) {}
-void hudbar_queue_item(uint16_t) {}
-void hudbar_notify_nav(void) {}
-void hudbar_refresh(void) {}
-const char *hud_name_lookup(int) { return nullptr; }
 bool perfstats_visible(void) { return false; }
 bool perfstats_panel_rect(float *,float *,float *,float *) { return false; }
 void perfstats_set_pos(float,float,float,float) {}
