@@ -55,6 +55,9 @@ packaging/*/*.pkg.tar.zst
 /shots/
 /forge_imgui.ini
 
+# external gateway admin clone (GPL-3.0-or-later, separate project)
+/xxgu-gateway/mhg-gateway-admin/
+
 # downloaded by the build (FFmpeg source tarball)
 /third_party/ffmpeg/
 

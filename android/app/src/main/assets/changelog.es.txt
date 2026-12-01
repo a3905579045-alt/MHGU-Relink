@@ -1,3 +1,8 @@
+MHGU Relink 0.3.9 · 2026-12-01
+
+2026-12-01: vuelta atrás de la rueda de atajos
+El código vuelve a 0.3.6: se retiran los cambios de rueda de atajos y Merodeador de 0.3.7 / 0.3.8. Se mantienen las correcciones de nombres de host / IPv6 del servidor de salas y la de copias de seguridad tras migrar el guardado.
+
 MHGU Relink 0.3.5 · 2026-11-28
 
 2026-11-28: enciclopedia y HUD

@@ -1,3 +1,8 @@
+MHGU Relink 0.3.9 · 2026-12-01
+
+2026-12-01: shortcut wheel rollback
+Code is back at 0.3.6: the 0.3.7 / 0.3.8 shortcut wheel and Prowler changes are withdrawn. The room-server hostname/IPv6 fixes and the save-migration backup fix are kept.
+
 MHGU Relink 0.3.5 · 2026-11-28
 
 2026-11-28: encyclopedia and HUD update
