@@ -1924,8 +1924,9 @@ extern "C" uint64_t touch_input(bool pad_connected, bool typing, uint64_t *butto
             was = visible;
         }
     }
-    // The native moved HUD shows with a controller too, not only while the touch controls are on the screen.
-    g_touch_hud = (visible || pad_connected) && !typing && config_live_touch_hud() != HUD_OFF;
+    // The moved HUD follows the touch controls only: with a controller and the controls hidden the game's HUD stays
+    // where it is (as before 0.3.5, when the six-slot bar gave a reason to move it for a pad too).
+    g_touch_hud = visible && !typing && config_live_touch_hud() != HUD_OFF;
     bool ammo_hidden = !in_mode(C_AMMO_UP, s.menu, s.in_quest, ranged);
     bool item_hidden = !config_live_touch_show(TB_ITEM_ARROWS);
     if (ammo_hidden && s.ammo_arrow_source) {
