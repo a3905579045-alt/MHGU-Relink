@@ -1,6 +1,6 @@
 # 更新日志
 
-## 未发布
+## 0.4.0（2026-12-01）
 
 - **移除六格道具栏与快捷轮盘**：这两项是 0.3.5 加入的（移植自 MHGU-Xth 0.2.2-fix100），现在整体拿掉。`[Touch] MoveHUD` 只剩 `Off` / `On`（原生 HUD / 移位后的原生 HUD），默认 `Off`；原生 5 格道具条、道具栏左右滑动与箭头、鼠标滚轮翻格照旧。
 - **删除的代码**：`runtime/hle/custom_itembar.c`（六格条导航）、`hudbar.c` / `hudbar.h`（道具袋快照与使用队列）、`wheelmenu.c` / `wheelmenu.h`（＋菜单的轮盘入口）、`touch.cpp` 里的六格条 / 第六格快捷圈 / 八方向轮盘绘制与输入、布局编辑器里的 `hud_items` / `hud_shortcut` / `item_wheel` 控件、设置 → 触控的“配置快捷轮盘”页与 `MoveHUD` 的 Bar / Wheel / BarWheel 选项。

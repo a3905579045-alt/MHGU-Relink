@@ -16,8 +16,8 @@ android {
         applicationId "com.mhgu.relink"
         minSdk 28
         targetSdk 35
-        versionCode 219
-        versionName "0.3.9"
+        versionCode 220
+        versionName "0.4.0"
         ndk {
             abiFilters 'arm64-v8a'
             if (project.hasProperty('emu')) abiFilters 'x86_64'  // (dev_emu.sh: el emulador de la PC)
