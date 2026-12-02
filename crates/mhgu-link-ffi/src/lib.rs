@@ -45,6 +45,10 @@ struct Peer {
     stream: Arc<Mutex<TcpStream>>,
     /// The peer's `Hello` (its name and MAC go into the network's node table).
     hello: Hello,
+    /// Its node slot (`ldn.c`'s `L.nodes[]` index, 1..): the address is `subnet | (slot + 1)` and the
+    /// slot stays with the peer while it is in the room, so a joiner's address never collides with a
+    /// player who stayed through somebody else leaving.
+    node: u8,
     ip: u32,
     /// The token of its WELCOME (identifies its `MHGD` datagrams), and where they come from.
     token: u32,
@@ -485,6 +489,50 @@ fn node_ip(subnet: u32, node: u8) -> u32 {
     subnet | node as u32
 }
 
+/// `nn::ldn`'s result for a network that is full (`ldn.c`'s `R_TOO_MANY_PLAYERS`): sent to a joiner
+/// the host has no node slot for, so it fails the join instead of waiting for a WELCOME that never comes.
+const R_TOO_MANY_PLAYERS: u32 = 203 | (144 << 9);
+
+/// The network's broadcast address, as `ldn.c`'s `ldn_broadcast_ip()` has it: `subnet | 0xFF`, or the
+/// all-ones address while there is no subnet yet. (A RyuLdn link keeps its game traffic on the server —
+/// `ryu_xmit` — so the mask branch of that function can never reach this relay.)
+fn broadcast_ip(subnet: u32) -> u32 {
+    if subnet != 0 {
+        subnet | 0xFF
+    } else {
+        0xFFFF_FFFF
+    }
+}
+
+fn is_broadcast(dst: u32, subnet: u32) -> bool {
+    dst == 0xFFFF_FFFF || dst == broadcast_ip(subnet)
+}
+
+/// One packet, the way `ldn.c`'s `host_route` sees it: which peers get a copy, and whether the host's
+/// own sockets do (`all || p->dst_ip == L.own_ip`).
+struct Route {
+    peers: Vec<usize>,
+    local: bool,
+}
+
+/// Upstream `host_route`'s selection: a broadcast or the all-ones address goes to every peer but the
+/// sending one; a unicast goes to the peer whose address is the destination; and a destination that is
+/// nobody's address (the host's own included) goes nowhere. `ips` are the peers' addresses; the indexes
+/// in [`Route::peers`] refer to them.
+fn host_route(dst: u32, subnet: u32, own_ip: u32, ips: &[u32], exclude: Option<usize>) -> Route {
+    let all = is_broadcast(dst, subnet);
+    let local = all || dst == own_ip;
+    if all {
+        return Route {
+            peers: (0..ips.len()).filter(|&i| Some(i) != exclude).collect(),
+            local,
+        };
+    }
+    let target = ips.iter().position(|ip| *ip == dst).filter(|&i| Some(i) != exclude);
+    Route { peers: target.into_iter().collect(), local }
+}
+
+
 
 /// The MAC the game uses for itself (the C base's `L.mac`): the join Hello carries it so the host's
 /// node table names this machine as the game expects; a random MAC leaves the game without its own node
@@ -530,6 +578,16 @@ fn joiner_own_ip(info: &[u8], node: u8) -> (u32, u32) {
     (own, own & 0xFFFF_FF00)
 }
 
+/// The network's node maximum (`ldn.c`'s `L.info[NI_NODE_MAX]`): the blob's value when it is one this
+/// link can serve, else the protocol's own maximum (the C side fills the field in when it creates the
+/// network, so a blob that does not carry one is not a reason to refuse every player).
+fn node_max_of(info: &[u8]) -> u8 {
+    match info.get(proto::NI_NODE_MAX).copied() {
+        Some(m) if m >= 1 && m <= proto::MAX_NODES => m,
+        _ => proto::MAX_NODES,
+    }
+}
+
 /// The `NetworkInfo` blob's node count, kept in step with the peers we serve.
 fn set_node_count(info: &mut [u8], n: u8) {
     if info.len() > proto::NI_NODE_COUNT {
@@ -540,9 +598,17 @@ fn set_node_count(info: &mut [u8], n: u8) {
 /// Rebuilds the node table of the host's `NetworkInfo` (node 0 is us, then each peer's `Hello`), and
 /// returns it (`ldn.c` `node_at`/`push_info_locked`).
 fn rebuild_nodes(info: &mut [u8], own_ip: u32, own_mac: &[u8; 6], own_name: &str, own_lcv: u16, peers: &[Peer]) {
-    let max = info.get(proto::NI_NODE_MAX).copied().unwrap_or(proto::MAX_NODES).min(proto::MAX_NODES);
-    let n = (peers.len() as u8 + 1).min(max);
-    set_node_count(info, n);
+    let max = node_max_of(info);
+    // Empty the table first: a player who left leaves a disconnected hole behind (`ldn.c` zeroes the
+    // slot and keeps its node id), and the slots after the last player must read as empty.
+    for i in 0..max as usize {
+        let at = proto::NI_NODES + i * proto::NODE_SIZE;
+        if at + proto::NODE_SIZE > info.len() {
+            break;
+        }
+        info[at..at + proto::NODE_SIZE].fill(0);
+        info[at + proto::NODE_ID] = i as u8;
+    }
     let put = |info: &mut [u8], i: usize, ip: u32, mac: &[u8], name: &str, lcv: u16| {
         let at = proto::NI_NODES + i * proto::NODE_SIZE;
         if at + proto::NODE_SIZE > info.len() {
@@ -559,7 +625,14 @@ fn rebuild_nodes(info: &mut [u8], own_ip: u32, own_mac: &[u8; 6], own_name: &str
         info[at + proto::NODE_LCV..at + proto::NODE_LCV + 2].copy_from_slice(&lcv.to_le_bytes());
     };
     put(info, 0, own_ip, own_mac, own_name, own_lcv);
-    for (i, p) in peers.iter().take(max.saturating_sub(1) as usize).enumerate() {
+    // The node count covers every slot in use: a joiner checks the entry at the node its WELCOME named,
+    // so a hole below the highest slot must stay inside the table the game reads.
+    let mut highest = 0u8;
+    for p in peers {
+        let n = p.node as usize;
+        if n == 0 || n >= max as usize {
+            continue;
+        }
         let name: String = p
             .hello
             .name
@@ -567,8 +640,10 @@ fn rebuild_nodes(info: &mut [u8], own_ip: u32, own_mac: &[u8; 6], own_name: &str
             .take_while(|c| **c != 0)
             .map(|c| *c as char)
             .collect();
-        put(info, i + 1, p.ip, &p.hello.mac, &name, p.hello.lcv);
+        put(info, n, p.ip, &p.hello.mac, &name, p.hello.lcv);
+        highest = highest.max(n as u8);
     }
+    set_node_count(info, (highest + 1).min(max));
 }
 
 /// Sends the host's current `NetworkInfo` to every peer (`F_INFO`).
@@ -778,8 +853,10 @@ pub extern "C" fn mhgu_ldn_host(
                                         );
                                     }
                                     v.src_ip = ip;
-                                    relay_from_udp(idx, &v, &data);
-                                    with(|st| st.packets.push_back((v, data)));
+                                    let local = relay_from_udp(idx, &v, &data);
+                                    if local {
+                                        with(|st| st.packets.push_back((v, data)));
+                                    }
                                 }
                             }
                             _ => {}
@@ -810,8 +887,10 @@ pub extern "C" fn mhgu_ldn_host(
                         proto::U_DATA if payload.len() >= proto::VPACKET_SIZE => {
                             if let Some(v) = MhguVPacket::parse(payload) {
                                 let data = payload[proto::VPACKET_SIZE..].to_vec();
-                                relay_from_udp(idx, &v, &data);
-                                with(|st| st.packets.push_back((v, data)));
+                                let local = relay_from_udp(idx, &v, &data);
+                                if local {
+                                    with(|st| st.packets.push_back((v, data)));
+                                }
                             }
                         }
                         _ => {}
@@ -911,14 +990,31 @@ fn serve_peer_relay(stream: TcpStream, relay: Option<(u32, u64)>) {
     // Through the hub server the accepted socket comes from the server; its address is where the
     // station's relayed datagrams will come from (ldn.c's `l->uaddr = acc.from`).
     let peer_addr = hello_stream.peer_addr().ok();
+    // A full network refuses the join (`accept_one` returns R_TOO_MANY_PLAYERS): the answer goes out
+    // before the state is locked, and the joiner sees a refusal rather than a link that never answers.
+    if with(|st| (1..node_max_of(&st.info) as usize).all(|n| st.peers.iter().any(|p| p.node as usize == n))) {
+        let nodes = with(|st| node_max_of(&st.info));
+        eprintln!("[link] host: the network is full ({nodes} nodes): refusing the join");
+        let _ = write_frame(&mut hello_stream, proto::F_REFUSE, &[&R_TOO_MANY_PLAYERS.to_le_bytes()]);
+        return;
+    }
+
     // The WELCOME must already show this peer's node: the joining client checks that the entry at the
     // WELCOME's node index is marked connected in the NetworkInfo it is handed.
     let (node, info, writer) = {
         let mut g = STATE.lock().unwrap();
         let Some(st) = g.as_mut() else { return };
         // ldn's node slots are 1.. (0 is the host, and the WELCOME's byte indexes the NetworkInfo's
-        // node table): the first peer is 1, its address .2.
-        let node = (st.peers.len() + 1).min(proto::MAX_NODES as usize - 1) as u8;
+        // node table): the first peer is 1, its address .2. `accept_one` takes the first free slot and
+        // refuses the join when there is none; the slot belongs to the player until it leaves, so an
+        // address is never handed to a second player while its owner is still in the room.
+        let node_max = node_max_of(&st.info);
+        let Some(slot) = (1..node_max as usize).find(|n| !st.peers.iter().any(|p| p.node as usize == *n))
+        else {
+            eprintln!("[link] host: the network filled up while the join was answered");
+            return;
+        };
+        let node = slot as u8;
         let ip = st.subnet | (node as u32 + 1);
         let writer = match hello_stream.try_clone() {
             Ok(w) => Arc::new(Mutex::new(w)),
@@ -927,6 +1023,7 @@ fn serve_peer_relay(stream: TcpStream, relay: Option<(u32, u64)>) {
         st.peers.push(Peer {
             stream: Arc::clone(&writer),
             hello: hello.clone(),
+            node,
             ip,
             token: 0, // set with the WELCOME below
             udp: if relay.is_some() { peer_addr } else { None },
@@ -938,14 +1035,14 @@ fn serve_peer_relay(stream: TcpStream, relay: Option<(u32, u64)>) {
             direct: DirectState::new(relay.is_some() && DIRECT.load(Ordering::Relaxed)),
         });
         let (own_ip, own_mac, own_name, own_lcv) = (st.own_ip, st.mac, st.name.clone(), st.lcv);
-        let peers: Vec<Peer> = st.peers.iter().map(|p| Peer { stream: Arc::clone(&p.stream), hello: p.hello.clone(), ip: p.ip, token: p.token, udp: p.udp, udp_rx: p.udp_rx, relay: p.relay, direct: p.direct }).collect();
+        let peers: Vec<Peer> = st.peers.iter().map(|p| Peer { stream: Arc::clone(&p.stream), hello: p.hello.clone(), node: p.node, ip: p.ip, token: p.token, udp: p.udp, udp_rx: p.udp_rx, relay: p.relay, direct: p.direct }).collect();
         rebuild_nodes(&mut st.info, own_ip, &own_mac, &own_name, own_lcv, &peers);
         (node, st.info.clone(), writer)
     };
     // WELCOME: node, pad[3], token u32, the network's NetworkInfo.
     let token: u32 = rand_u32();
     with(|st| {
-        if let Some(p) = st.peers.iter_mut().rev().find(|p| p.token == 0 && p.ip == (st.subnet | (node as u32 + 1))) {
+        if let Some(p) = st.peers.iter_mut().find(|p| p.token == 0 && p.node == node) {
             p.token = token;
         }
     });
@@ -997,8 +1094,10 @@ fn serve_peer_relay(stream: TcpStream, relay: Option<(u32, u64)>) {
                                   std::net::Ipv4Addr::from(v.src_ip), v.src_port);
                     }
                 }
-                relay_packet(&stream, &v, &data);
-                with(|st| st.packets.push_back((v, data)));
+                let local = relay_packet(&stream, &v, &data);
+                if local {
+                    with(|st| st.packets.push_back((v, data)));
+                }
             }
             proto::F_AUX => {
                 relay_aux(&stream, &p);
@@ -1018,7 +1117,7 @@ fn serve_peer_relay(stream: TcpStream, relay: Option<(u32, u64)>) {
         if let Some(st) = g.as_mut() {
             st.peers.retain(|p| !Arc::ptr_eq(&p.stream, &stream));
             let (own_ip, own_mac, own_name, own_lcv) = (st.own_ip, st.mac, st.name.clone(), st.lcv);
-            let peers: Vec<Peer> = st.peers.iter().map(|p| Peer { stream: Arc::clone(&p.stream), hello: p.hello.clone(), ip: p.ip, token: p.token, udp: p.udp, udp_rx: p.udp_rx, relay: p.relay, direct: p.direct }).collect();
+            let peers: Vec<Peer> = st.peers.iter().map(|p| Peer { stream: Arc::clone(&p.stream), hello: p.hello.clone(), node: p.node, ip: p.ip, token: p.token, udp: p.udp, udp_rx: p.udp_rx, relay: p.relay, direct: p.direct }).collect();
             rebuild_nodes(&mut st.info, own_ip, &own_mac, &own_name, own_lcv, &peers);
         }
     }
@@ -1089,21 +1188,27 @@ fn rand_u32() -> u32 {
     (n ^ (n >> 32)) as u32 | 1
 }
 
-/// Relays a packet from `from` to every other peer (the host is the relay).
-fn relay_packet(from: &Arc<Mutex<TcpStream>>, v: &MhguVPacket, data: &[u8]) {
-    let targets: Vec<Arc<Mutex<TcpStream>>> = with(|st| {
-        st.peers.iter().filter(|p| !Arc::ptr_eq(&p.stream, from)).map(|p| Arc::clone(&p.stream)).collect()
+/// Forwards a packet the host received on a peer's TCP link to the peers [`host_route`] picks out of
+/// it, and answers whether it also belongs to the host's own sockets.
+fn relay_packet(from: &Arc<Mutex<TcpStream>>, v: &MhguVPacket, data: &[u8]) -> bool {
+    let (targets, local): (Vec<Arc<Mutex<TcpStream>>>, bool) = with(|st| {
+        let ex = st.peers.iter().position(|p| Arc::ptr_eq(&p.stream, from));
+        let ips: Vec<u32> = st.peers.iter().map(|p| p.ip).collect();
+        let route = host_route(v.dst_ip, st.subnet, st.own_ip, &ips, ex);
+        let targets = route.peers.iter().filter_map(|&i| st.peers.get(i)).map(|p| Arc::clone(&p.stream)).collect();
+        (targets, route.local)
     });
     let body = [&v.to_bytes()[..], data].concat();
     for t in targets {
         let mut s = t.lock().unwrap();
         let _ = write_frame(&mut s, proto::F_PACKET, &[&body]);
     }
+    local
 }
 
-/// Relays a datagram received on the host's UDP socket (`sender`: the peer it came from) to the other
-/// players, straight to those with a working direct path and through the server for the rest.
-fn relay_from_udp(sender: usize, v: &MhguVPacket, data: &[u8]) {
+/// Relays a datagram received on the host's UDP socket to the peers [`host_route`] picks out for it,
+/// straight to those with a working direct path and through the server for the rest.
+fn relay_from_udp(sender: usize, v: &MhguVPacket, data: &[u8]) -> bool {
     let body = [&v.to_bytes()[..], data].concat();
     let udp = with(|st| st.udp.clone());
     let now = Instant::now();
@@ -1114,24 +1219,29 @@ fn relay_from_udp(sender: usize, v: &MhguVPacket, data: &[u8]) {
         relay_addr: Option<SocketAddr>,
         direct: Option<(u32, u64, SocketAddr)>,
     }
-    let peers: Vec<Target> = with(|st| {
-        st.peers
+    let (peers, local): (Vec<Target>, bool) = with(|st| {
+        let ips: Vec<u32> = st.peers.iter().map(|p| p.ip).collect();
+        let route = host_route(v.dst_ip, st.subnet, st.own_ip, &ips, Some(sender));
+        let peers = route
+            .peers
             .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != sender)
-            .map(|(_, p)| Target {
-                stream: Arc::clone(&p.stream),
-                token: p.token,
-                relay: p.relay,
-                relay_addr: p.udp.filter(|_| now.duration_since(p.udp_rx) < Duration::from_secs(15)),
-                direct: match (p.direct.usable(now), p.direct.peer, p.relay) {
-                    (true, Some(addr), Some((pair, _))) if p.direct.dkey != 0 => {
-                        Some((pair, p.direct.dkey, addr))
-                    }
-                    _ => None,
-                },
+            .filter_map(|&i| st.peers.get(i))
+            .map(|p| {
+                Target {
+                    stream: Arc::clone(&p.stream),
+                    token: p.token,
+                    relay: p.relay,
+                    relay_addr: p.udp.filter(|_| now.duration_since(p.udp_rx) < Duration::from_secs(15)),
+                    direct: match (p.direct.usable(now), p.direct.peer, p.relay) {
+                        (true, Some(addr), Some((pair, _))) if p.direct.dkey != 0 => {
+                            Some((pair, p.direct.dkey, addr))
+                        }
+                        _ => None,
+                    },
+                }
             })
-            .collect()
+            .collect();
+        (peers, route.local)
     });
     for t in peers {
         let inner = mhgu_link::udp::datagram(t.token, proto::U_DATA, &body);
@@ -1156,6 +1266,7 @@ fn relay_from_udp(sender: usize, v: &MhguVPacket, data: &[u8]) {
             }
         }
     }
+    local
 }
 
 fn relay_aux(from: &Arc<Mutex<TcpStream>>, data: &[u8]) {
@@ -2124,19 +2235,27 @@ pub extern "C" fn mhgu_ldn_send(p: *const MhguVPacket, data: *const u8, len: u32
     let now = std::time::Instant::now();
     // Per peer: the direct path when it works, else its `MHGD` datagram path when it is up, else TCP.
     let peers: Vec<(Arc<Mutex<TcpStream>>, Option<SocketAddr>, u32, bool, Option<(u32, u64)>, Option<(u32, u64, SocketAddr)>)> = with(|st| {
-        st.peers
+        let ips: Vec<u32> = st.peers.iter().map(|p| p.ip).collect();
+        let route = host_route(v.dst_ip, st.subnet, st.own_ip, &ips, None);
+        route
+            .peers
             .iter()
-            .map(|p| (
-                Arc::clone(&p.stream),
-                p.udp,
-                p.token,
-                now.duration_since(p.udp_rx) < Duration::from_secs(15),
-                p.relay,
-                match (p.direct.usable(now), p.direct.peer, p.relay) {
-                    (true, Some(addr), Some((pair, _))) if p.direct.dkey != 0 => Some((pair, p.direct.dkey, addr)),
-                    _ => None,
-                },
-            ))
+            .filter_map(|&i| st.peers.get(i))
+            .map(|p| {
+                (
+                    Arc::clone(&p.stream),
+                    p.udp,
+                    p.token,
+                    now.duration_since(p.udp_rx) < Duration::from_secs(15),
+                    p.relay,
+                    match (p.direct.usable(now), p.direct.peer, p.relay) {
+                        (true, Some(addr), Some((pair, _))) if p.direct.dkey != 0 => {
+                            Some((pair, p.direct.dkey, addr))
+                        }
+                        _ => None,
+                    },
+                )
+            })
             .collect()
     });
     if std::env::var_os("MHGU_TRACE_LINK").is_some() {
@@ -2215,6 +2334,60 @@ pub extern "C" fn mhgu_ldn_poll() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `host_route`: a unicast that names a player reaches that player only, never everybody (the bug
+    /// this selection was added for: a three-player room where B's packets landed in C's sockets).
+    #[test]
+    fn host_route_unicast_names_one_peer() {
+        let subnet = 0xA9FE_0B00; // 169.254.11.0
+        let own = subnet | 1;
+        let ips = [subnet | 2, subnet | 3, subnet | 4];
+        let route = host_route(subnet | 3, subnet, own, &ips, None);
+        assert_eq!(route.peers, vec![1]);
+        assert!(!route.local);
+    }
+
+    /// The sender never gets its own packet back, and a destination nobody owns goes nowhere.
+    #[test]
+    fn host_route_skips_sender_and_unknown() {
+        let subnet = 0xA9FE_0B00;
+        let own = subnet | 1;
+        let ips = [subnet | 2, subnet | 3];
+        assert!(host_route(subnet | 3, subnet, own, &ips, Some(1)).peers.is_empty());
+        let route = host_route(subnet | 9, subnet, own, &ips, None);
+        assert!(route.peers.is_empty());
+        assert!(!route.local, "a stranger's address is not the host's either");
+        // The host's own address: its sockets, and no peer.
+        let route = host_route(own, subnet, own, &ips, None);
+        assert!(route.peers.is_empty());
+        assert!(route.local);
+    }
+
+    /// Broadcast (the subnet's own, and the all-ones address) reaches every peer but the sender, and
+    /// always reaches the host's sockets.
+    #[test]
+    fn host_route_broadcast_is_everyone() {
+        let subnet = 0xA9FE_0B00;
+        let own = subnet | 1;
+        let ips = [subnet | 2, subnet | 3, subnet | 4];
+        let route = host_route(subnet | 0xFF, subnet, own, &ips, Some(0));
+        assert_eq!(route.peers, vec![1, 2]);
+        assert!(route.local);
+        let route = host_route(0xFFFF_FFFF, subnet, own, &ips, None);
+        assert_eq!(route.peers, vec![0, 1, 2]);
+        assert!(route.local);
+    }
+
+    /// With no subnet yet `ldn_broadcast_ip()` is the all-ones address: `0.0.0.255` is nobody's
+    /// broadcast then (the C side reads the same function).
+    #[test]
+    fn broadcast_needs_a_subnet() {
+        assert_eq!(broadcast_ip(0), 0xFFFF_FFFF);
+        assert_eq!(broadcast_ip(0xA9FE_0B00), 0xA9FE_0BFF);
+        assert!(is_broadcast(0xFFFF_FFFF, 0));
+        assert!(!is_broadcast(0xFF, 0));
+        assert!(is_broadcast(0xA9FE_0BFF, 0xA9FE_0B00));
+    }
 
     /// The query is the relay prefix + `MHGQ` + 12 zero bytes; never bigger than the server's answer.
     #[test]

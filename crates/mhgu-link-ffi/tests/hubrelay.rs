@@ -17,10 +17,17 @@ fn valid_info() -> Vec<u8> {
 }
 static GOT: AtomicU32 = AtomicU32::new(0);
 
-extern "C" fn on_packet(_p: *const MhguVPacket, data: *const u8, len: u32) {
+extern "C" fn on_packet(p: *const MhguVPacket, data: *const u8, len: u32) {
     let _ = unsafe { std::slice::from_raw_parts(data, len as usize) };
     GOT.fetch_add(1, Ordering::SeqCst);
-    if HOST.load(Ordering::SeqCst) { mhgu_ldn_send(_p, data, len); }
+    if HOST.load(Ordering::SeqCst) {
+        // Answer the player the packet came from: the host sends a unicast to the peer whose address is
+        // the destination (`host_route`), so a reply addressed back at the host itself would stop there.
+        let mut v = unsafe { *p };
+        v.dst_ip = v.src_ip;
+        v.src_ip = mhgu_ldn_own_ip();
+        mhgu_ldn_send(&v, data, len);
+    }
 }
 extern "C" fn on_aux(_d: *const u8, _l: u32) {}
 
