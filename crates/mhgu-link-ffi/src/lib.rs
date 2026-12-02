@@ -11,7 +11,7 @@ use std::ffi::{c_char, c_int, CStr};
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -64,6 +64,12 @@ struct Peer {
 
 /// [Multiplayer] Direct for the next link: 0 keeps every game packet on the relay.
 static DIRECT: AtomicBool = AtomicBool::new(true);
+
+/// Upstream `ldn.c`'s `pkt_count(pkt_tx, ...)`: the packets handed to each kind of path — straight to a
+/// player, through the relay as a datagram, or down the TCP link.
+static TX_DIRECT: AtomicU64 = AtomicU64::new(0);
+static TX_UDP: AtomicU64 = AtomicU64::new(0);
+static TX_TCP: AtomicU64 = AtomicU64::new(0);
 
 /// Without two-way proof of the direct path for this long, game packets go back to the relay
 /// (direct hellos every second: three lost in a row).
@@ -1201,7 +1207,9 @@ fn relay_packet(from: &Arc<Mutex<TcpStream>>, v: &MhguVPacket, data: &[u8]) -> b
     let body = [&v.to_bytes()[..], data].concat();
     for t in targets {
         let mut s = t.lock().unwrap();
-        let _ = write_frame(&mut s, proto::F_PACKET, &[&body]);
+        if write_frame(&mut s, proto::F_PACKET, &[&body]).is_ok() {
+            TX_TCP.fetch_add(1, AtomicOrdering::Relaxed);
+        }
     }
     local
 }
@@ -1245,6 +1253,7 @@ fn relay_from_udp(sender: usize, v: &MhguVPacket, data: &[u8]) -> bool {
     });
     for t in peers {
         let inner = mhgu_link::udp::datagram(t.token, proto::U_DATA, &body);
+        let direct = t.direct.is_some();
         let (d, to) = if let Some((pair, dkey, addr)) = t.direct {
             ([&relay_prefix(pair, dkey)[..], &inner[..]].concat(), addr)
         } else if let (Some(addr), Some(relay)) = (t.relay_addr, t.relay) {
@@ -1253,16 +1262,26 @@ fn relay_from_udp(sender: usize, v: &MhguVPacket, data: &[u8]) -> bool {
             (inner, t.relay_addr.unwrap())
         } else {
             let mut s = t.stream.lock().unwrap();
-            let _ = write_frame(&mut s, proto::F_PACKET, &[&body]);
+            if write_frame(&mut s, proto::F_PACKET, &[&body]).is_ok() {
+                TX_TCP.fetch_add(1, AtomicOrdering::Relaxed);
+            }
             continue;
         };
         match &udp {
             Some(udp) => {
-                let _ = udp.send_to(&d, to);
+                if udp.send_to(&d, to).is_ok() {
+                    if direct {
+                        TX_DIRECT.fetch_add(1, AtomicOrdering::Relaxed);
+                    } else {
+                        TX_UDP.fetch_add(1, AtomicOrdering::Relaxed);
+                    }
+                }
             }
             None => {
                 let mut s = t.stream.lock().unwrap();
-                let _ = write_frame(&mut s, proto::F_PACKET, &[&body]);
+                if write_frame(&mut s, proto::F_PACKET, &[&body]).is_ok() {
+                    TX_TCP.fetch_add(1, AtomicOrdering::Relaxed);
+                }
             }
         }
     }
@@ -2269,6 +2288,7 @@ pub extern "C" fn mhgu_ldn_send(p: *const MhguVPacket, data: *const u8, len: u32
     }
     for (stream, addr, token, up, relay, direct) in peers {
         let inner = mhgu_link::udp::datagram(token, proto::U_DATA, &frame);
+        let direct_path = direct.is_some();
         let send = if let Some((pair, dkey, addr)) = direct {
             Some(([&relay_prefix(pair, dkey)[..], &inner[..]].concat(), addr))
         } else if let (Some(addr), true) = (addr, up) {
@@ -2281,7 +2301,13 @@ pub extern "C" fn mhgu_ldn_send(p: *const MhguVPacket, data: *const u8, len: u32
             None
         };
         if let (Some(udp), Some((d, addr))) = (&udp, send) {
-            let _ = udp.send_to(&d, addr);
+            if udp.send_to(&d, addr).is_ok() {
+                if direct_path {
+                    TX_DIRECT.fetch_add(1, AtomicOrdering::Relaxed);
+                } else {
+                    TX_UDP.fetch_add(1, AtomicOrdering::Relaxed);
+                }
+            }
             if std::env::var_os("MHGU_TRACE_LINK").is_some() {
                 use std::sync::atomic::{AtomicU64, Ordering};
                 static N: AtomicU64 = AtomicU64::new(0);
@@ -2293,7 +2319,9 @@ pub extern "C" fn mhgu_ldn_send(p: *const MhguVPacket, data: *const u8, len: u32
             continue;
         }
         let mut s = stream.lock().unwrap();
-        let _ = write_frame(&mut s, proto::F_PACKET, &[&frame]);
+        if write_frame(&mut s, proto::F_PACKET, &[&frame]).is_ok() {
+            TX_TCP.fetch_add(1, AtomicOrdering::Relaxed);
+        }
     }
 }
 
@@ -2329,6 +2357,21 @@ pub extern "C" fn mhgu_ldn_poll() {
             f(d.as_ptr(), d.len() as u32);
         }
     }
+}
+
+/// Upstream `ldn.c`'s three `pkt_count(pkt_tx, PATH_*)` totals: `out[0]` straight to a player,
+/// `out[1]` through the relay as a datagram, `out[2]` down the TCP link.
+#[no_mangle]
+pub extern "C" fn mhgu_ldn_tx_counts(out: *mut u64) {
+    if out.is_null() {
+        return;
+    }
+    let v = [
+        TX_DIRECT.load(AtomicOrdering::Relaxed),
+        TX_UDP.load(AtomicOrdering::Relaxed),
+        TX_TCP.load(AtomicOrdering::Relaxed),
+    ];
+    unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), out, 3) };
 }
 
 #[cfg(test)]

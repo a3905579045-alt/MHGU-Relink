@@ -92,6 +92,10 @@ void mhgu_ldn_send_aux(const uint8_t *data, uint32_t len);
 /* Delivers everything received since the last call (from the game's thread). */
 void mhgu_ldn_poll(void);
 
+/* The packets handed to each kind of path so far (ldn.c's pkt_count): out[0] straight to a player,
+   out[1] through the relay as a datagram, out[2] down the TCP link. 0 keeps every packet on the relay. */
+void mhgu_ldn_tx_counts(uint64_t out[3]);
+
 /* LAN search: one host found by a broadcast probe. */
 typedef struct {
     uint32_t ip;   /* the host's address */
