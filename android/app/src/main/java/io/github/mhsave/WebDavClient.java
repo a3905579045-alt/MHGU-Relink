@@ -389,7 +389,7 @@ public final class WebDavClient {
 
         DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
         factory.setNamespaceAware(true);
-        factory.setXIncludeAware(false);
+        // XInclude is off by default. Android parsers can throw even when asked to disable it.
         factory.setExpandEntityReferences(false);
         setFeature(factory, XMLConstants.FEATURE_SECURE_PROCESSING, true);
         setFeature(factory, "http://apache.org/xml/features/disallow-doctype-decl", true);
@@ -409,7 +409,7 @@ public final class WebDavClient {
     private static void setFeature(DocumentBuilderFactory factory, String feature, boolean value) {
         try {
             factory.setFeature(feature, value);
-        } catch (ParserConfigurationException ignored) {
+        } catch (ParserConfigurationException | UnsupportedOperationException ignored) {
             // Android's parser does not know every Xerces feature; the explicit string checks above
             // still reject DTDs and entities.
         }
