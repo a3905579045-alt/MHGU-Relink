@@ -18,8 +18,13 @@ extern "C" fn on_packet(p: *const MhguVPacket, data: *const u8, len: u32) {
     *LAST.lock().unwrap() = body.clone();
     GOT.fetch_add(1, Ordering::SeqCst);
     if HOST_ROLE.load(Ordering::SeqCst) {
-        // Echo it: the joiner's packet goes back to it.
-        mhgu_ldn_send(p, data, len);
+        // Echo it: the joiner's packet goes back to it. The reply is addressed to the player it came
+        // from — the host sends a unicast to the peer whose address is the destination (`host_route`),
+        // so one addressed back at the host itself would be delivered there and stop.
+        let mut v = unsafe { *p };
+        v.dst_ip = v.src_ip;
+        v.src_ip = mhgu_ldn_own_ip();
+        mhgu_ldn_send(&v, data, len);
     }
 }
 
