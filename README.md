@@ -1,5 +1,6 @@
 # MHGU Relink
 我们即将重构 Relink，以 MHGURecomp 最新版本为基底，迁移 Rust 联机层（待定可能直接沿用上游原版）与服务端（Rust 重构的 hub-server 带有联邦功能百分百保留）；使用干净基线，不沿用 gu-native 触控逻辑，后续重新开发类似崛起风格的触控。
+
 **Monster Hunter Generations Ultimate（Switch 1.4.0）的 PC / Android 原生重编译版，加上 Rust 联机与模拟器 Crossplay。**
 
 游戏原本的 32 位 ARM 代码由本项目静态翻译成 C，再由同一份宿主运行时在 Vulkan 上执行；Switch 的系统服务、
