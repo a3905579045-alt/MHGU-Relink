@@ -1,0 +1,122 @@
+# never commit: the game, keys, saves, the game code made from it, signing keys
+exefs/
+romfs/
+/game/
+/generated/
+*.keystore
+keystore.properties
+/keys/
+prod.keys
+title.keys
+libmhgugame.so
+libmhgugame.id
+/system/
+/system_backup/
+
+# built (Android)
+android/.gradle/
+android/build/
+android/app/build/
+android/app/src/main/jniLibs/
+android/local.properties
+native/build/
+target/
+tests/network/output/
+deps/src/
+deps/out/
+deps/tmp/
+__pycache__/
+*.apk
+*.log
+
+# built (PC) and Rust
+/build/
+/obj/
+/target/
+/dist/
+packaging/arch-game/pkg/
+packaging/arch-game/src/
+packaging/*/*.pkg.tar.zst
+
+# game data and caches written next to the executable (repository root)
+/mhgurecomp.ini
+/log.txt
+/log_prev.txt
+/cache/
+/mods/
+/cheats/
+/dlc/
+/save/
+/Saves/
+/cloud.ini
+/cloud.ini.tmp
+/update/
+/engine_modules/
+/shots/
+/forge_imgui.ini
+
+# external gateway admin clone (GPL-3.0-or-later, separate project)
+/xxgu-gateway/mhg-gateway-admin/
+
+# downloaded by the build (FFmpeg source tarball)
+/third_party/ffmpeg/
+
+# game code made from a dump: build it locally, never commit it
+/mhgugame.so
+/mhgugame.dll
+/mhgugame.id
+/mhgugame-windows.dll
+
+# built gateway source (GPL sub-tree)
+/xxgu-gateway/build/
+
+# Local test output and runtime data
+/analysis/
+/run/
+
+# hub server state (identity seed, admin-approved federation peers)
+mhgu-hub.identity
+mhgu-hub.federation
+
+# Private files, local data, and alternate build directories
+/mhgu-game/
+/data/
+/bonus/
+/run[0-9]*/
+/build-*/
+/obj-*/
+.venv/
+.env
+.env.*
+*.keys
+*.nsp
+*.xci
+*.nca
+*.nro
+*.nso
+*.npdm
+*.arc
+*.jks
+*.pass
+*.p12
+*.pfx
+*.pem
+*.key
+*.db
+*.sqlite*
+*.aab
+*.o
+*.a
+*.exe
+*.so
+*.dll
+*.zip
+*.rar
+*.7z
+*.tar.gz
+*.tar.xz
+*.part
+*.pyc
+/third_party/MHGU-CraftWheel/
+/runtime/encyclopedia_data.h
+/android/app/src/main/assets/forge-v*/

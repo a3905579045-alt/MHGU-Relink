@@ -1,0 +1,15 @@
+[package]
+name = "mhgu-link"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The in-game Local Play link (MHGL/MHGD) as a Rust client library, wire-compatible with MHGURecomp."
+
+[dependencies]
+mhgu-protocol = { path = "../mhgu-protocol" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+mhgu-hub = { path = "../mhgu-hub" }

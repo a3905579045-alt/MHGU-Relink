@@ -1,0 +1,4 @@
+MHGU-Relink cloud saves
+Independent MIT implementation. The save-format layout is compatible with the MHGU/MHXX save tools;
+no GPL-licensed source code is included in this feature.
+Networking: OkHttp 4.12.0 / Okio 3.6.0 / Kotlin 1.9.10, Apache-2.0.

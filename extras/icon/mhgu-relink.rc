@@ -1,0 +1,4 @@
+// The game's icon on Windows (Makefile: windres, linked into mhgu-relink.exe; the updater has its own). SDL takes
+// the window's icon from the exe's first one. mhgu-relink.ico: 16 to 256 px, smooth-scaled from the vector source
+// mhgu-relink.svg (the Hunter Arts / weapon-class emblem panel; mhgu-relink-128.png is the same art for Linux).
+1 ICON "mhgu-relink.ico"

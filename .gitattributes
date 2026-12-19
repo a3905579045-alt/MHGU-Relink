@@ -1,0 +1,7 @@
+*.sh text eol=lf
+/android/gradlew text eol=lf
+
+
+# Preserve resource-manifest hashes on every platform.
+/android/app/src/main/assets/forge-v1.5.1/** -text
+/android/app/src/main/assets/forge-v2.0.0/** -text

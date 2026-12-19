@@ -1,0 +1,26 @@
+MHGU Relink 0.4.2 · 2026-12-19
+
+Fixed accidental guarding on Charge Blade R+X at high FPS with Lenient input. Hold A to send items from the Trader or Meownster Hunters to the Item Box. Mouse confirmation can also be held. Menu bindings enable menu control automatically and show a notice on save.
+Added optional SGSR 2 alongside FSR 3.1. Upscaling remains off by default. Improved frame pacing, audio decoding, memory write tracking, 4K HUD alignment and GPU compatibility.
+Multiplayer still uses Rust. Updated hubs share mod and cheat names across servers. Logs include disconnect and call stack diagnostics.
+Startup now checks exefs/sdk. Even builds with bundled game code need the complete 1.4.0 game folder.
+
+MHGU Relink 0.4.1 · 2026-12-18
+
+Fixed high-FPS attack windows, collisions, monster movement and ballista aiming. Added Smooth VSync, controller selection, separate Sheathe and R+X+A bindings. Improved JIT, Forge and shader caching.
+Relink still uses Rust for multiplayer. Join by code, invite friends or set Do not disturb / Appear offline. Protocol v5 shares active mod folder and cheat names in multiplayer. Experimental autokick is off by default.
+
+MHGU Relink 0.4.0 · 2026-12-01
+
+2026-12-01: six-slot bar and shortcut wheel removed
+The touch HUD is native or moved again (native by default); the native 5-slot strip, its swipes and the mouse wheel on the item bar still work. touch_wheel.txt / touch_shortcut.txt can be deleted; the matching lines in old touch layouts are ignored.
+
+MHGU Relink 0.3.9 · 2026-12-01
+
+2026-12-01: shortcut wheel rollback
+Code is back at 0.3.6: the 0.3.7 / 0.3.8 shortcut wheel and Prowler changes are withdrawn. The room-server hostname/IPv6 fixes and the save-migration backup fix are kept.
+
+MHGU Relink 0.3.5 · 2026-11-28
+
+2026-11-28: encyclopedia and HUD update
+Built-in MHGU encyclopedia (Chinese/English, full long lists); six-slot item bar and eight-way shortcut wheel; reworked settings navigation; status HUD back to automatic left alignment; Android update check fixed; Android GPU driver entry restored.

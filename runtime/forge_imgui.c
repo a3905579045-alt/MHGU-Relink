@@ -1,0 +1,685 @@
+// Forge plugins' Dear ImGui calls. Forge exports cimgui's C API (ig* / Im*) to its plugins; here those imports run
+// the host's Dear ImGui (the overlay's context, runtime/overlay.cpp). The calls themselves are generated
+// (tools/imgui_thunks.py -> forge_imgui_thunks.inc, included below); this file has what they rely on.
+//
+// Mirrors: a plugin sees ImGui's objects (ImGuiIO, ImGuiStyle, ImDrawList...) in its own 32-bit layout, at guest
+// addresses. Every host object a plugin gets hold of has a mirror: a block of guest memory in that layout, and a
+// shadow of it (the values last copied in). m_out (an object handed to the plugin): its fields are copied in. m_in
+// (an object from the plugin): the fields the plugin changed since (guest differs from the shadow) are copied to the
+// host object first. Around every call the objects passed or returned are brought up to date, and ImGuiIO /
+// ImGuiStyle / ImGuiPlatformIO (read and written at any time) both ways. Fields: bytes as they are, size_t, strings
+// and other data pointers (guest memory: its host address and back; a host string the plugin reads: a copy in guest
+// memory), pointers to other objects (their mirrors), function pointers (not carried over). Internal structs
+// (imgui_internal.h) are opaque: their address is all that means something. An object in the plugin's own memory
+// (a struct of its own passed by address) gets a host object of its own, kept in step the same way.
+#include <stdarg.h>
+#include <string.h>
+
+#define CIMGUI_DEFINE_ENUMS_AND_STRUCTS
+#include "cimgui.h"
+
+#include "forge.h"
+#include "hle.h"
+#include "romfs.h"
+
+// ------------------------------------------------------------------ argument helpers (used by the thunks)
+#define GP(a) ((a) ? G2H(a) : NULL)  // guest pointer -> host pointer (NULL stays NULL)
+
+static inline float ig_f(uint32_t w) { float f; memcpy(&f, &w, 4); return f; }
+static inline double ig_d(uint32_t lo, uint32_t hi) {
+    uint64_t v = (uint64_t)hi << 32 | lo;
+    double d;
+    memcpy(&d, &v, 8);
+    return d;
+}
+
+static bool in_guest(const void *p) {
+    return (uintptr_t)p >= GUEST_BASE && (uintptr_t)p < GUEST_BASE + 0x100000000ull;
+}
+
+// a host pointer the plugin gets: guest memory's own address; host memory has none (0, logged once per call site)
+static uint32_t h2g_quiet(const void *p) { return in_guest(p) ? (uint32_t)((uintptr_t)p - GUEST_BASE) : 0; }
+#define h2g(p) ({                                                                            \
+    const void *p_ = (const void *)(p);                                                      \
+    static bool told_;                                                                       \
+    if (p_ && !in_guest(p_) && !told_) {                                                     \
+        told_ = true;                                                                        \
+        LOG("[forge] %s returns a pointer to ImGui's memory: the plugin gets NULL\n", __func__); \
+    }                                                                                        \
+    h2g_quiet(p_);                                                                           \
+})
+
+static __thread Cpu *t_cpu;  // the plugin's thread, during its ImGui calls (callbacks run on it)
+static __thread uint32_t t_cb;  // the guest function behind the callback trampoline being passed
+
+// printf-style text from the guest's arguments
+static __thread char t_fmt[16384];
+static const char *ig_fmt(Cpu *c, uint32_t fmt, int reg, uint32_t stk_off) {
+    forge_format(t_fmt, sizeof t_fmt, fmt ? gstr(fmt) : "", c, reg, c->r[13] + stk_off);
+    return t_fmt;
+}
+static const char *ig_vfmt(Cpu *c, uint32_t fmt, uint32_t ap) {  // (AAPCS va_list: the address of the next argument)
+    forge_format(t_fmt, sizeof t_fmt, fmt ? gstr(fmt) : "", c, 4, ap);
+    return t_fmt;
+}
+
+// const char *const items[]: the guest's array of 32-bit pointers as a host one
+static const char **ig_strarr(uint32_t a, uint32_t n) {
+    static __thread const char **buf;
+    static __thread uint32_t cap;
+    if (!a) return NULL;
+    if ((int32_t)n < 0) n = 0;
+    if (n > cap) {
+        cap = n + 16;
+        buf = realloc(buf, cap * sizeof *buf);
+    }
+    for (uint32_t i = 0; i < n; i++) buf[i] = GP(LD32(a + 4 * i));
+    return buf;
+}
+
+// ------------------------------------------------------------------ guest memory for mirrors and string copies
+static struct { uint32_t addr, size; } g_free[256];
+static int g_nfree;
+
+static uint32_t gmem_alloc(uint32_t size) {
+    size = (size + 15) & ~15u;
+    for (int i = 0; i < g_nfree; i++)
+        if (g_free[i].size == size) {
+            uint32_t a = g_free[i].addr;
+            g_free[i] = g_free[--g_nfree];
+            memset(G2H(a), 0, size);
+            return a;
+        }
+    return hle_alloc(size);
+}
+
+static void gmem_free(uint32_t addr, uint32_t size) {
+    if (g_nfree < 256) g_free[g_nfree].addr = addr, g_free[g_nfree++].size = (size + 15) & ~15u;
+}
+
+// Host strings the plugin reads, copied into guest memory (by their host address; again if the text changed)
+#define NSTR 1024
+static struct { const char *host; uint32_t guest, cap; } strs[NSTR];
+static int nstrs;
+
+static uint32_t ig_str_out(const char *s) {
+    if (!s) return 0;
+    if (in_guest(s)) return h2g_quiet(s);
+    size_t n = strlen(s) + 1;
+    int i = 0;
+    while (i < nstrs && strs[i].host != s) i++;
+    if (i < nstrs && !strcmp(gstr(strs[i].guest), s)) return strs[i].guest;
+    if (i == nstrs) {
+        if (nstrs == NSTR) i = (int)((uintptr_t)s >> 4) % NSTR;  // (full: reuse a slot)
+        else nstrs++;
+        strs[i].host = s, strs[i].guest = 0, strs[i].cap = 0;
+    }
+    if (n > strs[i].cap) {
+        if (strs[i].guest) gmem_free(strs[i].guest, strs[i].cap);
+        strs[i].cap = (uint32_t)((n + 15) & ~15u);
+        strs[i].guest = gmem_alloc(strs[i].cap);
+    }
+    memcpy(G2H(strs[i].guest), s, n);
+    return strs[i].guest;
+}
+
+// ------------------------------------------------------------------ mirrors
+enum { MF_RAW, MF_SIZE, MF_STR, MF_OBJ, MF_DATA, MF_FN };
+typedef struct { uint32_t g, h, n; uint8_t kind; uint16_t type; } MField;  // offsets in the guest / host layout
+typedef struct { const char *name; uint32_t gsize, hsize; const MField *f; uint32_t nf; bool hot; } MType;
+
+#define FORGE_IMGUI_TABLES
+#include "forge_imgui_thunks.inc"
+#undef FORGE_IMGUI_TABLES
+
+enum { M_OWN_GUEST = 1, M_OWN_HOST = 2 };  // the guest block is ours / the host object is ours (plugin's object)
+typedef struct { void *host; uint32_t guest; uint16_t type; uint8_t flags; uint8_t *shadow; } Mirror;
+
+#define MAXM 8192   // mirrors (slots of the two hash tables: twice that)
+static Mirror mir[MAXM];
+static int nmir, mfree_list[MAXM], nmfree;
+static int hidx[2 * MAXM], gidx[2 * MAXM];  // open addressing: index + 1, 0 empty, -1 deleted
+static int hot[64], nhot;
+
+static uint32_t hash_ptr(uintptr_t p) { return (uint32_t)((p >> 3) * 0x9E3779B1u ^ (p >> 35)); }
+
+static Mirror *find_host(const void *h, int type) {
+    for (uint32_t k = hash_ptr((uintptr_t)h + (uintptr_t)type * 0x10001), n = 0; n < 2 * MAXM; n++, k++) {
+        int i = hidx[k % (2 * MAXM)];
+        if (!i) return NULL;
+        if (i > 0 && mir[i - 1].host == h && mir[i - 1].type == type) return &mir[i - 1];
+    }
+    return NULL;
+}
+
+static Mirror *find_guest(uint32_t g) {
+    for (uint32_t k = hash_ptr(g), n = 0; n < 2 * MAXM; n++, k++) {
+        int i = gidx[k % (2 * MAXM)];
+        if (!i) return NULL;
+        if (i > 0 && mir[i - 1].guest == g) return &mir[i - 1];
+    }
+    return NULL;
+}
+
+static void table_put(int *t, uint32_t k, int v) {
+    for (;; k++)
+        if (t[k % (2 * MAXM)] <= 0) { t[k % (2 * MAXM)] = v; return; }
+}
+
+static void table_del(int *t, uint32_t k, int v) {
+    for (uint32_t n = 0; n < 2 * MAXM; n++, k++) {
+        int *e = &t[k % (2 * MAXM)];
+        if (!*e) return;
+        if (*e == v) { *e = -1; return; }
+    }
+}
+
+static uint32_t mtype_gsize(int type) { return mtypes[type].f ? mtypes[type].gsize : 16; }
+
+static Mirror *mirror_new(void *h, int type, uint32_t g, int flags) {
+    int i;
+    if (nmfree) i = mfree_list[--nmfree];
+    else if (nmir < MAXM) i = nmir++;
+    else {
+        static bool told;
+        if (!told) told = true, LOG("[forge] too many ImGui objects for plugins\n");
+        return NULL;
+    }
+    Mirror *m = &mir[i];
+    m->host = h, m->type = (uint16_t)type, m->flags = (uint8_t)flags;
+    m->guest = g ? g : gmem_alloc(mtype_gsize(type));
+    if (!g) m->flags |= M_OWN_GUEST;
+    m->shadow = mtypes[type].f ? calloc(1, mtypes[type].gsize) : NULL;
+    table_put(hidx, hash_ptr((uintptr_t)h + (uintptr_t)type * 0x10001), i + 1);
+    table_put(gidx, hash_ptr(m->guest), i + 1);
+    if (mtypes[type].hot && nhot < 64) hot[nhot++] = i;
+    return m;
+}
+
+static void mirror_drop(Mirror *m) {
+    int i = (int)(m - mir);
+    table_del(hidx, hash_ptr((uintptr_t)m->host + (uintptr_t)m->type * 0x10001), i + 1);
+    table_del(gidx, hash_ptr(m->guest), i + 1);
+    for (int k = 0; k < nhot; k++)
+        if (hot[k] == i) hot[k--] = hot[--nhot];
+    if (m->flags & M_OWN_GUEST) gmem_free(m->guest, mtype_gsize(m->type));
+    free(m->shadow);
+    memset(m, 0, sizeof *m);
+    mfree_list[nmfree++] = i;
+}
+
+static void pull(Mirror *m);
+static int pull_depth;
+
+// the mirror of a host object (made if new; its fields copied in when it is made, or when refresh)
+static uint32_t mirror_of(const void *h, int type, bool refresh) {
+    if (!h) return 0;
+    Mirror *m = find_host(h, type);
+    bool made = !m;
+    if (!m && !(m = mirror_new((void *)h, type, 0, 0))) return 0;
+    if (mtypes[type].f && (made || refresh) && pull_depth < 8) {
+        pull_depth++;
+        pull(m);
+        pull_depth--;
+    }
+    return m->guest;
+}
+
+// host -> guest: every field
+static void pull(Mirror *m) {
+    const MType *t = &mtypes[m->type];
+    uint8_t *g = G2H(m->guest), *h = m->host, *s = m->shadow;
+    for (uint32_t i = 0; i < t->nf; i++) {
+        const MField *f = &t->f[i];
+        uint32_t v;
+        switch (f->kind) {
+        case MF_RAW:
+            memcpy(g + f->g, h + f->h, f->n);
+            memcpy(s + f->g, h + f->h, f->n);
+            continue;
+        case MF_SIZE: { size_t x; memcpy(&x, h + f->h, sizeof x); v = (uint32_t)x; break; }
+        case MF_STR: { const char *p; memcpy(&p, h + f->h, sizeof p); v = ig_str_out(p); break; }
+        case MF_DATA: { void *p; memcpy(&p, h + f->h, sizeof p); v = h2g_quiet(p); break; }
+        case MF_OBJ: { void *p; memcpy(&p, h + f->h, sizeof p); v = mirror_of(p, f->type, false); break; }
+        default: continue;  // (function pointers: not carried over)
+        }
+        memcpy(g + f->g, &v, 4);
+        memcpy(s + f->g, &v, 4);
+    }
+}
+
+// guest -> host: the fields the plugin changed
+static void push(Mirror *m) {
+    const MType *t = &mtypes[m->type];
+    uint8_t *g = G2H(m->guest), *h = m->host, *s = m->shadow;
+    for (uint32_t i = 0; i < t->nf; i++) {
+        const MField *f = &t->f[i];
+        if (f->kind == MF_RAW) {
+            if (!memcmp(g + f->g, s + f->g, f->n)) continue;
+            for (uint32_t k = 0; k < f->n; k++)  // (byte by byte: the host may have changed its neighbours since)
+                if (g[f->g + k] != s[f->g + k]) h[f->h + k] = s[f->g + k] = g[f->g + k];
+            continue;
+        }
+        if (f->kind == MF_FN || !memcmp(g + f->g, s + f->g, 4)) continue;
+        uint32_t v;
+        memcpy(&v, g + f->g, 4);
+        memcpy(s + f->g, &v, 4);
+        switch (f->kind) {
+        case MF_SIZE: { size_t x = v; memcpy(h + f->h, &x, sizeof x); break; }
+        case MF_STR: case MF_DATA: { void *p = GP(v); memcpy(h + f->h, &p, sizeof p); break; }
+        case MF_OBJ: {
+            Mirror *o = v ? find_guest(v) : NULL;
+            void *p = o ? o->host : NULL;
+            if (v && !o) break;  // (not an object we know: left as it is)
+            memcpy(h + f->h, &p, sizeof p);
+            break;
+        }
+        }
+    }
+}
+
+static void hot_push(void) {
+    for (int i = 0; i < nhot; i++) push(&mir[hot[i]]);
+}
+static void hot_pull(void) {
+    for (int i = 0; i < nhot; i++) pull(&mir[hot[i]]);
+}
+
+#define IG_ENTER(c) (t_cpu = (c), hot_push())
+// A method called on a null object (the thunks, tools/imgui_thunks.py): ImGui would read through the null pointer and
+// the game would close (c0000005 / SIGSEGV, as with a plugin's draw list that was never set). Skipped instead, its
+// result zero (size: a struct returned through r0's pointer, zeroed there); logged once per function, with the
+// plugin's code that called it (lr), so the plugin's author can find it.
+static void ig_null_self(Cpu *c, const char *fn, uint32_t size) {
+    static const char *told[64];
+    static int ntold;
+    bool seen = false;
+    for (int i = 0; i < ntold; i++) seen |= told[i] == fn;
+    if (!seen) {
+        if (ntold < 64) told[ntold++] = fn;
+        LOG("[forge] a plugin called %s on a null object (code at %08x): skipped\n", fn, c->r[14]);
+    }
+    if (size) memset(G2H(c->r[0]), 0, size);
+    else c->r[0] = c->r[1] = 0;
+}
+#define IG_LEAVE(c) hot_pull()
+
+// an object handed to the plugin / a new one it asked for (constructors)
+static uint32_t m_out(const void *h, int type) { return mirror_of(h, type, true); }
+static uint32_t m_out_new(const void *h, int type) { return mirror_of(h, type, true); }
+
+// an object from the plugin: its host object, brought up to date
+static void *m_in(uint32_t g, int type) {
+    if (!g) return NULL;
+    Mirror *m = find_guest(g);
+    if (m) {
+        if (m->shadow) push(m);
+        return m->host;
+    }
+    if (!mtypes[type].f) {  // (an internal struct the plugin made itself: nothing to go by)
+        static bool told[MTYPES];
+        if (!told[type]) told[type] = true, LOG("[forge] plugin passed its own %s: not supported\n", mtypes[type].name);
+        return NULL;
+    }
+    // the plugin's own object (in its memory, its layout): a host object for it, all fields copied over
+    void *h = igMemAlloc(mtypes[type].hsize);
+    memset(h, 0, mtypes[type].hsize);
+    if (!(m = mirror_new(h, type, g, M_OWN_HOST))) return NULL;
+    for (uint32_t i = 0; i < mtypes[type].gsize; i++) m->shadow[i] = (uint8_t)~LD8(g + i);  // (all differ)
+    push(m);
+    return h;
+}
+
+static void m_after(uint32_t g) {  // (after a call: the object's fields as ImGui left them)
+    Mirror *m = g ? find_guest(g) : NULL;
+    if (m && m->shadow) pull(m);
+}
+
+static void m_destroy(uint32_t g) {  // (the host object was deleted by the call)
+    Mirror *m = g ? find_guest(g) : NULL;
+    if (m) mirror_drop(m);
+}
+
+// A file name a plugin gives ImGui (fonts, ImFileOpen, the ini): a console path. On the console Forge's ImGui opens it
+// through the mounts; here one in the RomFS ("app:/nativeNX/...", forge_fs_getRomFsMountPoint, or "rom:/") is the host
+// file behind it (a mod's copy if one replaces it); anything else is left as it is.
+static const char *ig_path(uint32_t g) {
+    const char *p = GP(g);
+    if (p && (!strncmp(p, "app:/", 5) || !strncmp(p, "rom:/", 5))) {
+        const char *h = romfs_host_path(p + 5);
+        if (h) return h;
+    }
+    return p;
+}
+
+// ------------------------------------------------------------------ callbacks (trampolines: the guest's function)
+static uint32_t cb_call(uint32_t fn, uint32_t a0, uint32_t a1) {
+    Cpu *c = t_cpu;
+    hot_pull();
+    c->r[0] = a0, c->r[1] = a1;
+    guest_call(c, fn);
+    hot_push();
+    return c->r[0];
+}
+
+static int tr_input_text(ImGuiInputTextCallbackData *d) {
+    uint32_t fn = t_cb, g = m_out(d, T_ImGuiInputTextCallbackData);
+    int r = (int)cb_call(fn, g, 0);
+    Mirror *m = find_guest(g);
+    if (m) push(m), mirror_drop(m);  // (the data lives on ImGui's stack: gone after this)
+    return r;
+}
+
+static void tr_size(ImGuiSizeCallbackData *d) {
+    uint32_t fn = t_cb, g = m_out(d, T_ImGuiSizeCallbackData);
+    cb_call(fn, g, 0);
+    Mirror *m = find_guest(g);
+    if (m) push(m), mirror_drop(m);
+}
+
+static const char *tr_getter_str(void *user, int idx) {
+    return GP(cb_call(t_cb, h2g_quiet(user), (uint32_t)idx));
+}
+
+static float tr_getter_float(void *user, int idx) {
+    uint32_t r = cb_call(t_cb, h2g_quiet(user), (uint32_t)idx);  // (softfp, as Forge's plugins: the float in r0)
+    return ig_f(r);
+}
+
+// ------------------------------------------------------------------ the calls (generated)
+#include "forge_imgui_thunks.inc"
+
+// ------------------------------------------------------------------ the calls written by hand
+// Allocators: plugins' ImGui memory is guest memory (the guest's malloc / free, as Forge's own alloc functions do)
+static uint32_t g_alloc_fn, g_free_fn;  // what the plugins get as Forge's (forge_onImGuiInit), and set
+static void imgui_alloc(Cpu *c) {  // (size, user)
+    guest_call(c, guest_sym("malloc"));
+}
+static void imgui_free(Cpu *c) {  // (ptr, user)
+    guest_call(c, guest_sym("free"));
+}
+
+HLE_FUNC("igMemAlloc", ig_igMemAlloc) { imgui_alloc(c); }
+HLE_FUNC("igMemFree", ig_igMemFree) { imgui_free(c); }
+HLE_FUNC("igSetAllocatorFunctions", ig_igSetAllocatorFunctions) {}  // (plugins pass on Forge's: guest malloc / free)
+HLE_FUNC("igGetAllocatorFunctions", ig_igGetAllocatorFunctions) {
+    if (ARG(0)) ST32(ARG(0), g_alloc_fn);
+    if (ARG(1)) ST32(ARG(1), g_free_fn);
+    if (ARG(2)) ST32(ARG(2), 0);
+}
+// One context, the overlay's: a plugin asking for another gets that one
+HLE_FUNC("igCreateContext", ig_igCreateContext) {
+    LOG("[forge] a plugin creates an ImGui context: it gets the overlay's\n");
+    RET(m_out(igGetCurrentContext(), T_ImGuiContext));
+}
+HLE_FUNC("igDestroyContext", ig_igDestroyContext) {}
+// ImFont::CalcTextSizeA: the generator leaves it out (its const char** out argument). Plugins that lay text out by its
+// width call it (the FF14 damage text: with it missing the move name was placed on top of the number).
+// AAPCS (softfp): r0 the ImVec2 result's address, r1 the font, r2 size, r3 max_width, then on the stack wrap_width,
+// text_begin, text_end, out_remaining.
+HLE_FUNC("ImFont_CalcTextSizeA", ig_ImFont_CalcTextSizeA) {
+    uint32_t ret = c->r[0], gfont = c->r[1];
+    float size = ig_f(c->r[2]), max_width = ig_f(c->r[3]), wrap = ig_f(STK(0));
+    uint32_t tb = STK(1), te = STK(2), rem = STK(3);
+    IG_ENTER(c);
+    void *font = m_in(gfont, 11);
+    const char *hb = GP(tb), *hrem = NULL;
+    ImVec2_c r = font ? ImFont_CalcTextSizeA(font, size, max_width, wrap, hb, GP(te), rem ? &hrem : NULL) : (ImVec2_c){0, 0};
+    m_after(gfont);
+    IG_LEAVE(c);
+    if (rem) ST32(rem, hrem ? tb + (uint32_t)(hrem - hb) : 0);
+    memcpy(G2H(ret), &r, sizeof r);
+    c->r[0] = ret;
+}
+// The frame is the overlay's (a plugin's NewFrame / Render would break it)
+static void frame_call(Cpu *c, const char *what) {
+    static bool told;
+    if (!told) told = true, LOG("[forge] a plugin calls ImGui %s: ignored (the overlay runs the frame)\n", what);
+    RET(0);
+}
+// ImGui's file functions: an ImFileHandle is the host's FILE *, which can't reach the plugin, so it gets a number
+// (1..MAX_FILES, an index into this table) as an opaque handle. ImFileRead / Write: (data, ImU64 size in r2:r3, ImU64
+// count on the stack, handle after it), ImU64 results in r0:r1.
+#define MAX_FILES 32
+static ImFileHandle ig_files[MAX_FILES];
+static pthread_mutex_t ig_files_lock = PTHREAD_MUTEX_INITIALIZER;
+static ImFileHandle ig_file(uint32_t h) { return h && h <= MAX_FILES ? ig_files[h - 1] : NULL; }
+static void ret64(Cpu *c, uint64_t v) { c->r[0] = (uint32_t)v, c->r[1] = (uint32_t)(v >> 32); }
+
+HLE_FUNC("igImFileOpen", ig_igImFileOpen) {
+    ImFileHandle f = igImFileOpen(ig_path(ARG(0)), GP(ARG(1)));
+    uint32_t h = 0;
+    pthread_mutex_lock(&ig_files_lock);
+    for (int i = 0; f && !h && i < MAX_FILES; i++)
+        if (!ig_files[i]) ig_files[i] = f, h = i + 1;
+    pthread_mutex_unlock(&ig_files_lock);
+    if (f && !h) LOG("[forge] a plugin has %d files open through ImGui: no more\n", MAX_FILES), igImFileClose(f);
+    RET(h);
+}
+HLE_FUNC("igImFileClose", ig_igImFileClose) {
+    ImFileHandle f = ig_file(ARG(0));
+    if (f) ig_files[ARG(0) - 1] = NULL;
+    RET(f && igImFileClose(f));
+}
+HLE_FUNC("igImFileGetSize", ig_igImFileGetSize) {
+    ImFileHandle f = ig_file(ARG(0));
+    ret64(c, f ? igImFileGetSize(f) : (uint64_t)-1);
+}
+HLE_FUNC("igImFileRead", ig_igImFileRead) {
+    ImFileHandle f = ig_file(STK(2));
+    uint64_t size = ARG64(2), count = (uint64_t)STK(1) << 32 | STK(0), room = 0x100000000ull - ARG(0);
+    // (fread may read() straight into the plugin's buffer: the kernel's write, which can't take a fault - backed and
+    // writable first, runtime/platform.h plat_commit; up to the end of guest memory)
+    if (f && ARG(0)) plat_commit((uint64_t)(uintptr_t)G2H(ARG(0)), count && size > room / count ? room : size * count);
+    ret64(c, f && ARG(0) ? igImFileRead(G2H(ARG(0)), size, count, f) : 0);
+}
+HLE_FUNC("igImFileWrite", ig_igImFileWrite) {
+    ImFileHandle f = ig_file(STK(2));
+    uint64_t size = ARG64(2), count = (uint64_t)STK(1) << 32 | STK(0);
+    ret64(c, f && ARG(0) ? igImFileWrite(G2H(ARG(0)), size, count, f) : 0);
+}
+
+// Texture pixels: a plugin fills an ImTextureData's pixels itself (GetPixels), which are in ImGui's host memory, so
+// it gets a copy of them in guest memory (the guest's malloc) instead. The copy goes over ImGui's when the texture is
+// registered and whenever ImGui is about to upload it (Status WantCreate / WantUpdates, after the plugins' frame
+// callbacks: tex_sync).
+typedef struct { ImTextureData *tex; uint32_t g, size; } TexPixels;
+#define MAX_TEXPIX 32
+static TexPixels texpix[MAX_TEXPIX];
+
+static uint32_t guest_alloc(Cpu *c, uint32_t n) {
+    c->r[0] = n;
+    guest_call(c, guest_sym("malloc"));
+    return c->r[0];
+}
+static void guest_free(Cpu *c, uint32_t p) {
+    c->r[0] = p;
+    guest_call(c, guest_sym("free"));
+}
+
+// Glyph ranges: ImGui's own list is host memory, so a plugin gets a copy of it in guest memory (the guest's malloc),
+// made at the first call. BuildRanges: the generator leaves it out (its ImVector<ImWchar> out argument, the plugin's:
+// 32-bit Size, Capacity, Data). The ranges are appended to it as ImGui does, its Data grown with the guest's malloc /
+// free (what the plugin's ImVector frees it with: Forge's allocators). A plugin that builds CJK ranges for its font
+// drew nothing with them left empty (the HP overlay of MHGURecomp-mods issue 30).
+HLE_FUNC("ImFontAtlas_GetGlyphRangesDefault", ig_ImFontAtlas_GetGlyphRangesDefault) {
+    static uint32_t copy;
+    uint32_t a0 = c->r[0];
+    IG_ENTER(c);
+    void *ha0 = m_in(a0, T_ImFontAtlas);
+    const ImWchar *r = ImFontAtlas_GetGlyphRangesDefault(ha0);
+    m_after(a0);
+    IG_LEAVE(c);
+    if (!copy && r) {
+        uint32_t n = 1;  // (with the 0 at its end)
+        while (r[n - 1]) n++;
+        if ((copy = guest_alloc(c, n * (uint32_t)sizeof *r))) memcpy(G2H(copy), r, n * sizeof *r);
+    }
+    c->r[0] = copy;
+}
+HLE_FUNC("ImFontGlyphRangesBuilder_BuildRanges", ig_ImFontGlyphRangesBuilder_BuildRanges) {
+    uint32_t a0 = c->r[0], out = c->r[1];
+    ImVector_ImWchar r = {0};
+    IG_ENTER(c);
+    void *ha0 = m_in(a0, T_ImFontGlyphRangesBuilder);
+    if (ha0) ImFontGlyphRangesBuilder_BuildRanges(ha0, &r);
+    m_after(a0);
+    IG_LEAVE(c);
+    if (out && r.Size > 0) {
+        int32_t size = (int32_t)LD32(out), cap = (int32_t)LD32(out + 4);
+        uint32_t data = LD32(out + 8);
+        if (size < 0 || !data) size = 0;
+        if (size + r.Size > cap || !data) {
+            int32_t want = size + r.Size, grown = cap + cap / 2;
+            int32_t ncap = grown > want ? grown : want;
+            uint32_t g = guest_alloc(c, (uint32_t)ncap * (uint32_t)sizeof(ImWchar));
+            if (g) {
+                if (size) memcpy(G2H(g), G2H(data), (size_t)size * sizeof(ImWchar));
+                if (data) guest_free(c, data);
+                data = g, cap = ncap;
+                ST32(out + 4, (uint32_t)cap);
+                ST32(out + 8, data);
+            }
+        }
+        if (data && size + r.Size <= cap) {
+            memcpy((ImWchar *)G2H(data) + size, r.Data, (size_t)r.Size * sizeof(ImWchar));
+            ST32(out, (uint32_t)(size + r.Size));
+        }
+    }
+    igMemFree(r.Data);
+}
+
+static TexPixels *tex_find(const ImTextureData *t) {
+    for (int i = 0; i < MAX_TEXPIX; i++)
+        if (texpix[i].tex == t) return &texpix[i];
+    return NULL;
+}
+
+static uint32_t tex_pixels(Cpu *c, ImTextureData *t) {
+    if (!t || !t->Pixels) return 0;
+    uint32_t size = (uint32_t)(t->Width * t->Height * t->BytesPerPixel);
+    TexPixels *e = tex_find(t);
+    if (e && e->size != size) guest_free(c, e->g), e->g = 0;  // (created again at another size)
+    if (!e && !(e = tex_find(NULL))) {
+        LOG("[forge] plugins have %d textures with pixels of their own: no more\n", MAX_TEXPIX);
+        return 0;
+    }
+    if (!e->g) {
+        uint32_t g = guest_alloc(c, size);
+        if (!g) return 0;
+        memcpy(G2H(g), t->Pixels, size);
+        e->tex = t, e->g = g, e->size = size;
+    }
+    return e->g;
+}
+
+static void tex_copy(TexPixels *e) {
+    ImTextureData *t = e->tex;
+    if (t->Pixels && (uint32_t)(t->Width * t->Height * t->BytesPerPixel) == e->size) memcpy(t->Pixels, G2H(e->g), e->size);
+}
+
+static void tex_sync(void) {
+    for (int i = 0; i < MAX_TEXPIX; i++)
+        if (texpix[i].tex && (texpix[i].tex->Status == ImTextureStatus_WantCreate ||
+                              texpix[i].tex->Status == ImTextureStatus_WantUpdates))
+            tex_copy(&texpix[i]);
+}
+
+HLE_FUNC("ImTextureData_GetPixels", ig_ImTextureData_GetPixels) {
+    uint32_t a0 = c->r[0];
+    IG_ENTER(c);
+    ImTextureData *t = m_in(a0, T_ImTextureData);
+    uint32_t g = tex_pixels(c, t);
+    m_after(a0);
+    IG_LEAVE(c);
+    c->r[0] = g;
+}
+HLE_FUNC("ImTextureData_GetPixelsAt", ig_ImTextureData_GetPixelsAt) {
+    uint32_t a0 = c->r[0], x = c->r[1], y = c->r[2];
+    IG_ENTER(c);
+    ImTextureData *t = m_in(a0, T_ImTextureData);
+    uint32_t g = tex_pixels(c, t);
+    if (g) g += (x + y * (uint32_t)t->Width) * (uint32_t)t->BytesPerPixel;
+    m_after(a0);
+    IG_LEAVE(c);
+    c->r[0] = g;
+}
+HLE_FUNC("igRegisterUserTexture", ig_igRegisterUserTexture) {
+    uint32_t a0 = c->r[0];
+    IG_ENTER(c);
+    ImTextureData *t = m_in(a0, T_ImTextureData);
+    TexPixels *e = t ? tex_find(t) : NULL;
+    if (e) tex_copy(e);
+    igRegisterUserTexture(t);
+    m_after(a0);
+    IG_LEAVE(c);
+}
+HLE_FUNC("ImTextureData_destroy", ig_ImTextureData_destroy) {
+    uint32_t a0 = c->r[0];
+    IG_ENTER(c);
+    ImTextureData *t = m_in(a0, T_ImTextureData);
+    TexPixels *e = t ? tex_find(t) : NULL;
+    if (e) guest_free(c, e->g), *e = (TexPixels){0};
+    ImTextureData_destroy(t);
+    m_destroy(a0);
+    IG_LEAVE(c);
+}
+
+// Context hooks: the plugin's ImGuiContextHook is its own struct (HookId, Type, Owner, Callback, UserData: 5 words),
+// kept in a copy of ours in guest memory (the plugin's may be on its stack). ImGui gets a hook whose callback runs the
+// plugin's on the thread building the frame (overlay_frame: the game's), with that copy, as ImGui would pass its own.
+static void tr_context_hook(ImGuiContext *ctx, ImGuiContextHook *h) {
+    uint32_t g = (uint32_t)(uintptr_t)h->UserData;
+    if (!t_cpu) return;  // (not a plugin's thread: ImGui shutting down at exit)
+    ST32(g, h->HookId);
+    cb_call(LD32(g + 12), m_out(ctx, T_ImGuiContext), g);
+}
+HLE_FUNC("igAddContextHook", ig_igAddContextHook) {
+    uint32_t a0 = c->r[0], a1 = c->r[1];
+    IG_ENTER(c);
+    ImGuiContext *ctx = m_in(a0, T_ImGuiContext);
+    ImGuiID id = 0;
+    if (ctx && a1 && LD32(a1 + 12)) {
+        uint32_t g = hle_alloc(20);
+        memcpy(G2H(g), G2H(a1), 20);
+        ImGuiContextHook h = {0};
+        h.Type = (ImGuiContextHookType)LD32(a1 + 4);
+        h.Owner = LD32(a1 + 8);
+        h.Callback = tr_context_hook;
+        h.UserData = (void *)(uintptr_t)g;
+        id = igAddContextHook(ctx, &h);
+        ST32(g, id);
+    }
+    m_after(a0);
+    IG_LEAVE(c);
+    c->r[0] = id;
+}
+
+HLE_FUNC("igNewFrame", ig_igNewFrame) { frame_call(c, "NewFrame"); }
+HLE_FUNC("igEndFrame", ig_igEndFrame) { frame_call(c, "EndFrame"); }
+HLE_FUNC("igRender", ig_igRender) { frame_call(c, "Render"); }
+HLE_FUNC("igGetDrawData", ig_igGetDrawData) { frame_call(c, "GetDrawData"); }
+
+// ------------------------------------------------------------------ the plugins' entry points (overlay.cpp)
+void forge_imgui_init(void *cpu) {
+    Cpu *c = cpu;
+    forge_plugins_nvn_init(c);
+    if (!g_alloc_fn) {
+        g_alloc_fn = hle_register("forge:imgui_alloc", imgui_alloc);
+        g_free_fn = hle_register("forge:imgui_free", imgui_free);
+    }
+    t_cpu = c;
+    uint32_t ctx = m_out(igGetCurrentContext(), T_ImGuiContext);
+    forge_plugins_imgui(c, FORGE_IMGUI_INIT, ctx, g_alloc_fn, g_free_fn);
+    hot_push();
+    forge_plugins_nvn_ready(c);
+}
+
+void forge_imgui_run(void *cpu, int which) {
+    Cpu *c = cpu;
+    t_cpu = c;
+    hot_pull();
+    forge_plugins_imgui(c, which, 0, 0, 0);
+    hot_push();
+    tex_sync();
+}

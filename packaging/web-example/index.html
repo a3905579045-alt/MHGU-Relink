@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#2d4335">
+<title>MHGU Relink · Hunter Hub</title>
+<link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+<div class="page">
+  <header class="masthead">
+    <div class="brand">
+      <div class="crest" aria-hidden="true"><span>MH</span><i></i></div>
+      <div>
+        <p class="eyebrow">MONSTER HUNTER GENERATIONS ULTIMATE</p>
+        <h1>Hunter Hub</h1>
+        <p class="tagline" id="tagline">Public gathering hall board</p>
+      </div>
+    </div>
+    <nav class="langs" aria-label="Language">
+      <button type="button" data-lang="en">EN</button>
+      <button type="button" data-lang="zh">中文</button>
+      <button type="button" data-lang="es">ES</button>
+    </nav>
+  </header>
+
+  <section class="stats" id="stats" aria-live="polite"></section>
+
+  <section class="board">
+    <div class="board-head">
+      <div>
+        <p class="eyebrow" id="boardEyebrow">GATHERING HALLS</p>
+        <h2 id="boardTitle">Open rooms</h2>
+      </div>
+      <p class="updated" id="updated"></p>
+    </div>
+    <div class="rooms" id="rooms" aria-live="polite">
+      <div class="empty"><span class="spinner"></span><p id="loading">Reading the board…</p></div>
+    </div>
+  </section>
+
+  <section class="board search-board" id="searchBoard" hidden>
+    <div class="board-head">
+      <div>
+        <p class="eyebrow" id="searchEyebrow">HUNTER SEARCH</p>
+        <h2 id="searchTitle">Hunter Search</h2>
+      </div>
+      <p class="updated" id="searchCount"></p>
+    </div>
+    <div class="table-wrap">
+      <table class="search-table">
+        <thead><tr><th>Link</th><th id="thHunters">Hunters</th><th id="thAccess">Access</th><th id="thStatus">Status</th></tr></thead>
+        <tbody id="searchRows"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer>
+    <span id="footerNote">Auto-refreshes every 5 seconds</span>
+    <a href="/api/hubs">/api/hubs</a>
+  </footer>
+</div>
+<script>
+const params = new URLSearchParams(location.search);
+const savedLang = localStorage.getItem('mhgu-hub-lang');
+let lang = params.get('lang') || savedLang || ((navigator.language || '').startsWith('zh') ? 'zh' : (navigator.language || '').startsWith('es') ? 'es' : 'en');
+
+const TEXT = {
+  en: {
+    tagline: 'Public gathering hall board', boardEyebrow: 'GATHERING HALLS', boardTitle: 'Open rooms',
+    rooms: 'Rooms', hunters: 'Hunters', searches: 'Hunter Search', connections: 'Connections', uptime: 'Uptime', updated: 'Updated',
+    loading: 'Reading the board…', none: 'No gathering halls are open right now.', error: 'The hub could not be reached.',
+    room: 'Room', quest: 'Quest', passcode: 'Passcode', access: 'Access', status: 'Status', open: 'Open', full: 'Full', waiting: 'Waiting',
+    public: 'Public', phone: 'Phone public', key: 'Key room', hunterSearch: 'Hunter search',
+    unnamed: 'Unnamed room', inQuest: 'In quest', noQuest: 'No quest selected', noPasscode: 'No passcode',
+    players: 'Hunters', auto: 'Auto-refreshes every 5 seconds', emptyNames: 'Waiting for hunters', roomIdle: 'Room idle', questElapsed: 'In quest', unknownQuest: 'Unknown quest'
+  },
+  zh: {
+    tagline: '公开集会所留言板', boardEyebrow: '集会所', boardTitle: '当前房间',
+    rooms: '房间', hunters: '猎人', searches: '猎人搜索', connections: '连接数', uptime: '运行时长', updated: '更新于',
+    loading: '正在读取留言板…', none: '当前没有开放的集会所。', error: '无法连接到 Hub。',
+    room: '房间', quest: '任务', passcode: '密码', access: '访问', status: '状态', open: '可加入', full: '已满', waiting: '等待中',
+    public: '公开', phone: '手机公共', key: 'Key 房间', hunterSearch: '猎人搜索',
+    unnamed: '未命名房间', inQuest: '任务中', noQuest: '未选任务', noPasscode: '无密码',
+    players: '猎人', auto: '每 5 秒自动刷新', emptyNames: '等待猎人加入', roomIdle: '房间空闲', questElapsed: '已出发', unknownQuest: '未知任务'
+  },
+  es: {
+    tagline: 'Tablón de salas públicas', boardEyebrow: 'SALAS DE REUNIÓN', boardTitle: 'Salas abiertas',
+    rooms: 'Salas', hunters: 'Cazadores', searches: 'Búsqueda', connections: 'Conexiones', uptime: 'Tiempo activo', updated: 'Actualizado',
+    loading: 'Leyendo el tablón…', none: 'No hay salas abiertas ahora.', error: 'No se pudo conectar con el hub.',
+    room: 'Sala', quest: 'Misión', passcode: 'Contraseña', access: 'Acceso', status: 'Estado', open: 'Abierta', full: 'Completa', waiting: 'Esperando',
+    public: 'Pública', phone: 'Pública de móvil', key: 'Sala con Key', hunterSearch: 'Búsqueda de cazadores',
+    unnamed: 'Sala sin nombre', inQuest: 'En misión', noQuest: 'Sin misión', noPasscode: 'Sin contraseña',
+    players: 'Cazadores', auto: 'Se actualiza cada 5 segundos', emptyNames: 'Esperando cazadores', roomIdle: 'Sala libre', questElapsed: 'En misión', unknownQuest: 'Misión desconocida'
+  }
+};
+const $ = s => document.querySelector(s);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const T = () => TEXT[lang] || TEXT.en;
+
+function setLang(next) {
+  lang = next;
+  localStorage.setItem('mhgu-hub-lang', lang);
+  document.documentElement.lang = lang;
+  for (const b of document.querySelectorAll('[data-lang]')) b.classList.toggle('active', b.dataset.lang === lang);
+  $('#tagline').textContent = T().tagline;
+  $('#boardEyebrow').textContent = T().boardEyebrow;
+  $('#boardTitle').textContent = T().boardTitle;
+  $('#searchEyebrow').textContent = T().hunterSearch;
+  $('#searchTitle').textContent = T().hunterSearch;
+  $('#thHunters').textContent = T().hunters;
+  $('#thAccess').textContent = T().access;
+  $('#thStatus').textContent = T().status;
+  $('#footerNote').textContent = T().auto;
+  renderStats(lastData);
+  renderRooms(lastData);
+  renderSearches(lastData);
+}
+
+for (const b of document.querySelectorAll('[data-lang]')) b.addEventListener('click', () => setLang(b.dataset.lang));
+
+let lastData = null;
+let lastError = false;
+
+function duration(sec) {
+  sec = Math.max(0, Number(sec) || 0);
+  const d = Math.floor(sec / 86400), h = Math.floor(sec % 86400 / 3600), m = Math.floor(sec % 3600 / 60);
+  if (d) return d + 'd ' + h + 'h';
+  if (h) return h + 'h ' + m + 'm';
+  return m + 'm';
+}
+function age(sec) {
+  sec = Math.max(0, Number(sec) || 0);
+  if (sec < 60) return sec + 's';
+  if (sec < 3600) return Math.floor(sec / 60) + 'm';
+  return Math.floor(sec / 3600) + 'h';
+}
+function access(h) {
+  if (h.access === 'phone') return ['phone', T().phone];
+  if (h.access === 'key' || h.locked) return ['key', T().key];
+  return ['public', T().public];
+}
+function questFor(h) {
+  const pick = (en, es, zh) => lang === 'zh' ? (zh || en) : lang === 'es' ? (es || en) : en;
+  return {
+    name: pick(h.quest_name, h.quest_name_es, h.quest_name_zh),
+    goal: pick(h.quest_goal, h.quest_goal_es, h.quest_goal_zh)
+  };
+}
+function questTitle(h) {
+  if (h.hunter_search) return T().hunterSearch;
+  if (!h.in_quest) return T().roomIdle;
+  const {name} = questFor(h);
+  if (name) return name;
+  if (h.quest_id) return T().unknownQuest + ' #' + h.quest_id;
+  return T().inQuest;
+}
+function questAge(sec) {
+  sec = Math.max(0, Number(sec) || 0);
+  return sec < 60 ? sec + 's' : duration(sec);
+}
+function roomState(h) {
+  const count = Number(h.count || h.players || 0), max = Number(h.max || 4);
+  return count >= max ? 'full' : count > 1 ? 'open' : 'waiting';
+}
+function pass(h) {
+  return h.passcode == null ? T().noPasscode : '#' + String(h.passcode).padStart(4, '0');
+}
+function names(h) {
+  if (!h.names || !h.names.length) return '';
+  return h.names.map(n => `<span class="hunter">${esc(n)}</span>`).join('');
+}
+function splitHubs(v) {
+  const all = v ? v.hubs || [] : [];
+  const rooms = all.filter(h => !h.hunter_search);
+  const searches = v && v.hunter_searches ? v.hunter_searches : all.filter(h => h.hunter_search);
+  return {rooms, searches};
+}
+function renderStats(v) {
+  const t = T();
+  const {rooms, searches} = splitHubs(v);
+  const hunters = rooms.reduce((n, h) => n + Number(h.count || h.players || 0), 0);
+  const items = [
+    ['rooms', rooms.length, t.rooms],
+    ['hunters', hunters, t.hunters],
+    ['searches', searches.length, t.searches],
+    ['connections', v ? Number(v.conns || 0) : 0, t.connections],
+    ['uptime', v ? duration(v.uptime) : '—', t.uptime]
+  ];
+  $('#stats').innerHTML = items.map(([kind, value, label]) =>
+    `<div class="stat ${kind}"><span class="stat-value">${esc(value)}</span><span class="stat-label">${esc(label)}</span></div>`
+  ).join('');
+}
+function renderRooms(v) {
+  const t = T();
+  if (!v) {
+    $('#rooms').innerHTML = `<div class="empty"><span class="spinner"></span><p>${esc(t.loading)}</p></div>`;
+    $('#updated').textContent = '';
+    return;
+  }
+  const hubs = splitHubs(v).rooms;
+  if (!hubs.length) {
+    $('#rooms').innerHTML = `<div class="empty"><div class="empty-mark">◇</div><p>${esc(t.none)}</p></div>`;
+  } else {
+    $('#rooms').innerHTML = hubs.map((h, i) => {
+      const [kind, label] = access(h);
+      const count = h.count || h.players || 0;
+      const max = h.max || 4;
+      const quest = questTitle(h);
+      const q = h.in_quest ? questFor(h) : {goal: ''};
+      const goal = q.goal ? `<span class="quest-goal">${esc(q.goal)}</span>` : '';
+      const rank = h.in_quest && h.quest_rank ? `<span class="quest-rank">${esc(h.quest_rank)}${h.quest_stars ? ' · ' + '★'.repeat(Math.min(10, Number(h.quest_stars))) : ''}</span>` : '';
+      const elapsed = h.in_quest && h.quest_age != null ? `<span class="quest-time">${esc(t.questElapsed)} ${esc(questAge(h.quest_age))}</span>` : '';
+      const st = h.full || roomState(h) === 'full' ? 'full' : roomState(h);
+      const hunterNames = names(h) || (st === 'full' ? '' : `<span class="hunter empty-name">${esc(t.emptyNames)}</span>`);
+      return `<article class="room ${kind}${st === 'full' ? ' full' : ''}">
+        <div class="room-top">
+          <div>
+            <p class="room-kicker">${esc(t.room)} ${i + 1} · Link ${esc(h.link)} · ${esc(age(h.age))}</p>
+            <h3>${esc(h.room_name || t.unnamed)}</h3>
+          </div>
+          <span class="badge ${kind}">${esc(label)}</span>
+        </div>
+        <div class="quest">
+          <span class="field-label">${esc(t.quest)}</span>
+          <strong>${esc(quest)}</strong>
+          ${goal}${rank}${elapsed}
+        </div>
+        <div class="hunters-row">
+          <div class="count"><b>${count}</b><span>/${max}</span></div>
+          <div class="hunter-list">${hunterNames}</div>
+        </div>
+        <div class="room-bottom">
+          <span class="pass ${h.passcode == null ? 'none' : ''}">${esc(t.passcode)} · ${esc(pass(h))}</span>
+          <span class="state ${st}">${esc(t[st])}</span>
+        </div>
+      </article>`;
+    }).join('');
+  }
+  const when = v.updated || new Date();
+  $('#updated').textContent = `${t.updated} ${new Date(when).toLocaleTimeString()}`;
+}
+
+function renderSearches(v) {
+  const t = T();
+  const searches = splitHubs(v).searches;
+  const board = $('#searchBoard');
+  board.hidden = !searches.length;
+  $('#searchCount').textContent = searches.length ? searches.length + ' · ' + t.searches : '';
+  if (!searches.length) { $('#searchRows').innerHTML = ''; return; }
+  $('#searchRows').innerHTML = searches.map(h => {
+    const [kind, label] = access(h);
+    const count = Number(h.count || h.players || 0), max = Number(h.max || 2);
+    const st = h.full || count >= max ? 'full' : count > 1 ? 'open' : 'waiting';
+    const hunterNames = names(h);
+    return `<tr>
+      <td><b>Link ${esc(h.link)}</b><span class="search-age">${esc(age(h.age))}</span></td>
+      <td><span class="search-count">${count}<i>/${max}</i></span>${hunterNames ? `<span class="search-names">${hunterNames}</span>` : ''}</td>
+      <td><span class="badge ${kind}">${esc(label)}</span></td>
+      <td><span class="state ${st}">${esc(t[st])}</span></td>
+    </tr>`;
+  }).join('');
+}
+
+async function tick() {
+  try {
+    const r = await fetch('/api/hubs', {cache: 'no-store'});
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    lastData = await r.json();
+    lastError = false;
+    renderStats(lastData);
+    renderRooms(lastData);
+    renderSearches(lastData);
+  } catch (e) {
+    lastError = true;
+    $('#stats').innerHTML = '';
+    $('#rooms').innerHTML = `<div class="empty error"><div class="empty-mark">!</div><p>${esc(T().error)}</p></div>`;
+    $('#updated').textContent = '';
+    $('#searchBoard').hidden = true;
+  }
+}
+setLang(lang);
+tick();
+setInterval(tick, 5000);
+</script>
+</body>
+</html>

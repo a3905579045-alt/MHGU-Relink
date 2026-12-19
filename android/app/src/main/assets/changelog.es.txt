@@ -1,0 +1,26 @@
+MHGU Relink 0.4.2 · 2026-12-19
+
+Se corrige la guardia involuntaria al pulsar R+X con el hacha cargada a FPS altos en modo de entrada flexible. Mantén A para enviar al baúl los objetos del mercader y las recompensas de los cazamiaunstruos. También puedes mantener pulsado el ratón para confirmar. Al reasignar botones del menú se activa su control y se avisa al guardar.
+SGSR 2 se añade como alternativa a FSR 3.1. El reescalado sigue desactivado por defecto. Mejoras en el límite de FPS, la decodificación de audio, el seguimiento de escrituras en memoria, la interfaz en 4K y la compatibilidad con la GPU.
+El multijugador sigue usando Rust. Los servidores actualizados comparten los nombres de mods y trucos entre sí. El registro incluye diagnósticos de desconexiones y de la pila de llamadas.
+Al iniciar se comprueba exefs/sdk. Incluso con el código integrado se necesita la carpeta completa del juego en la versión 1.4.0.
+
+MHGU Relink 0.4.1 · 2026-12-18
+
+Corregidos los ataques, empujones, movimientos de monstruos y la puntería de la balista a FPS altos. Se añaden VSync fluido, selección de mando y botones para envainar y pulsar R+X+A. Mejoras en el JIT, Forge y la caché de sombreadores.
+El multijugador sigue usando Rust. Puedes entrar por código, invitar a amigos, activar No molestar o aparecer sin conexión. El protocolo v5 comparte los nombres de las carpetas de mods y los trucos activos. La expulsión automática experimental está desactivada por defecto.
+
+MHGU Relink 0.4.0 · 2026-12-01
+
+2026-12-01: barra de 6 ranuras y rueda de atajos eliminadas
+El HUD táctil vuelve a ser nativo o desplazado (nativo por defecto); la tira nativa de 5 ranuras, sus deslizamientos y la rueda del ratón sobre la barra siguen igual. Se pueden borrar touch_wheel.txt / touch_shortcut.txt; las líneas correspondientes en diseños antiguos se ignoran.
+
+MHGU Relink 0.3.9 · 2026-12-01
+
+2026-12-01: vuelta atrás de la rueda de atajos
+El código vuelve a 0.3.6: se retiran los cambios de rueda de atajos y Merodeador de 0.3.7 / 0.3.8. Se mantienen las correcciones de nombres de host / IPv6 del servidor de salas y la de copias de seguridad tras migrar el guardado.
+
+MHGU Relink 0.3.5 · 2026-11-28
+
+2026-11-28: enciclopedia y HUD
+Enciclopedia MHGU integrada (chino/inglés, listas completas); barra de seis objetos y rueda de atajos de ocho direcciones; navegación de ajustes reorganizada; HUD de estado alineado a la izquierda; comprobación de actualizaciones de Android corregida; entrada de driver de GPU de Android restaurada.

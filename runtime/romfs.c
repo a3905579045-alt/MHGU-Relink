@@ -1,0 +1,526 @@
+// Virtual RomFS image (romfs.h). Layout as a real image: a 0x50-byte header, file data from 0x200 (each file
+// 16-byte aligned), then the directory hash table, directory entries, file hash table and file entries. The game's
+// RomFS code walks the tables itself, finding entries by hash, so their order only has to be consistent.
+#include "romfs.h"
+
+#include <dirent.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "arcmerge.h"
+#include "arc_check_cache.h"
+#include "romfs_partial.h"
+#include "romfs_tree.h"
+#include "rt.h"
+
+#define EMPTY 0xFFFFFFFFu
+#define DATA_START 0x200u
+
+static int by_name_dir(const void *a, const void *b) { return strcmp((*(Dir *const *)a)->name, (*(Dir *const *)b)->name); }
+static int by_name_file(const void *a, const void *b) { return strcmp((*(File *const *)a)->name, (*(File *const *)b)->name); }
+
+static void add_dir(Dir *d, Dir *c) {
+    if (d->ndirs == d->cdirs) d->dirs = realloc(d->dirs, sizeof *d->dirs * (d->cdirs = d->cdirs ? d->cdirs * 2 : 8));
+    d->dirs[d->ndirs++] = c;
+    c->parent = d;
+}
+static void add_file(Dir *d, File *f) {
+    if (d->nfiles == d->cfiles) d->files = realloc(d->files, sizeof *d->files * (d->cfiles = d->cfiles ? d->cfiles * 2 : 16));
+    d->files[d->nfiles++] = f;
+    f->parent = d;
+}
+
+// The mods' progress for the loading indicator (romfs_mods_progress): their files found while the folders are read,
+// then those applied of all of them. A big mod's first start can take a while (each archive it replaces is compared
+// with the game's, files nothing has read since they were unpacked), with the window showing nothing else.
+enum { MODS_IDLE, MODS_READING, MODS_APPLYING };
+static atomic_int g_mods_phase, g_mods_done, g_mods_total;
+static int g_arcs_compared, g_arcs_merged;  // (this mod's, for the log)
+
+bool romfs_mods_progress(int *done, int *total) {
+    int phase = atomic_load(&g_mods_phase);
+    if (phase == MODS_IDLE) return false;
+    if (done) *done = atomic_load(&g_mods_done);
+    if (total) *total = phase == MODS_APPLYING ? atomic_load(&g_mods_total) : 0;
+    return true;
+}
+
+static Dir *scan(const char *path, const char *name, int depth, bool base) {
+    if (depth > 32) return NULL;
+    DIR *dd = opendir(path);
+    if (!dd) return NULL;
+    Dir *dir = calloc(1, sizeof *dir);
+    dir->name = strdup(name);
+    struct dirent *e;
+    while ((e = readdir(dd))) {
+        if (e->d_name[0] == '.') continue;
+        size_t n = strlen(path) + strlen(e->d_name) + 2;
+        char *p = malloc(n);
+        snprintf(p, n, "%s/%s", path, e->d_name);
+        struct stat st;
+        if (stat(p, &st) != 0) { free(p); continue; }
+        if (S_ISDIR(st.st_mode)) {
+            Dir *c = scan(p, e->d_name, depth + 1, base);
+            free(p);
+            if (c) add_dir(dir, c);
+        } else if (S_ISREG(st.st_mode)) {
+            File *f = calloc(1, sizeof *f);
+            f->name = strdup(e->d_name), f->path = p, f->size = (uint64_t)st.st_size;
+            if (romfs_is_arc(f->name)) {
+                f->game_arc = base;
+#ifndef _WIN32
+                f->arc_key = arc_check_key(p, &st);
+#endif
+            }
+            add_file(dir, f);
+            if (atomic_load(&g_mods_phase) == MODS_READING) atomic_fetch_add(&g_mods_done, 1);
+        } else {
+            free(p);
+        }
+    }
+    closedir(dd);
+    return dir;
+}
+
+static Dir *prepared_root;
+static char *prepared_path;
+
+static int tree_files(const Dir *d) {
+    int n = d->nfiles;
+    for (int i = 0; i < d->ndirs; i++) n += tree_files(d->dirs[i]);
+    return n;
+}
+
+static void free_tree(Dir *d) {
+    if (!d) return;
+    for (int i = 0; i < d->ndirs; i++) free_tree(d->dirs[i]);
+    for (int i = 0; i < d->nfiles; i++) {
+        File *f = d->files[i];
+        free(f->name); free(f->path); free(f->orig); free(f->rpath); free(f);
+    }
+    free(d->name); free(d->dirs); free(d->files); free(d);
+}
+
+int romfs_prepare_base(const char *base_dir) {
+    free_tree(prepared_root);
+    free(prepared_path);
+    uint64_t t = plat_now_ns();
+    prepared_root = scan(base_dir, "", 0, true);
+    prepared_path = prepared_root ? strdup(base_dir) : NULL;
+    int n = prepared_root ? tree_files(prepared_root) : 0;
+    LOG("[boot] base romfs: %d files scanned once in %.3f s\n", n, (plat_now_ns() - t) / 1e9);
+    return n;
+}
+
+// Each archive a mod replaces is checked against the game's first (arc_partial: both entry tables). On a first start
+// that's ~4 ms a file, nearly all of it the virus scanner looking at a file nothing opened before (Windows Defender,
+// which remembers it after), against 0.05 ms once it has: 70 s for the HD mod's 7665 archives, one at a time. The
+// checks don't depend on each other, so they're all made ahead on a few threads (the scanner takes them in parallel:
+// ~10x with 16, worse again with 64), and merge() reads the answers. (Merging two mods' archives stays in order.)
+typedef struct { const File *orig; File *f; } Check;
+typedef struct { Check *c; int n, cap; atomic_int next; } Checks;
+
+static void find_checks(Dir *dst, Dir *src, Checks *cs) {  // (merge()'s matching: the archives it will ask about)
+    for (int i = 0; i < src->nfiles; i++) {
+        File *f = src->files[i];
+        if (!romfs_is_arc(f->name)) continue;
+        for (int k = 0; k < dst->nfiles; k++) {
+            File *d = dst->files[k];
+            if (strcasecmp(d->name, f->name)) continue;
+            if (!d->orig) {
+                if (cs->n == cs->cap) cs->c = realloc(cs->c, sizeof *cs->c * (cs->cap = cs->cap ? cs->cap * 2 : 256));
+                cs->c[cs->n++] = (Check){d, f};
+            }
+            break;
+        }
+    }
+    for (int i = 0; i < src->ndirs; i++)
+        for (int k = 0; k < dst->ndirs; k++)  // (a folder the game hasn't: nothing in it to compare)
+            if (!strcasecmp(dst->dirs[k]->name, src->dirs[i]->name)) { find_checks(dst->dirs[k], src->dirs[i], cs); break; }
+}
+
+static uint64_t archive_key(const File *f) {
+#ifdef _WIN32
+    return arc_check_key(f->path, NULL);  // UCRT stat has only second-resolution times.
+#else
+    return f->arc_key;
+#endif
+}
+
+static void *check_thread(void *arg) {
+    Checks *cs = arg;
+    for (int i; (i = atomic_fetch_add(&cs->next, 1)) < cs->n;) {
+        const File *orig = cs->c[i].orig;
+        File *mod = cs->c[i].f;
+        mod->partial = arc_check_partial(orig->path, archive_key(orig), mod->path, archive_key(mod)) ? 1 : 2;
+        atomic_fetch_add(&g_mods_done, 1);  // (its file's count: merge() doesn't add it again)
+    }
+    return NULL;
+}
+
+static void check_ahead(Dir *dst, Dir *src) {
+    Checks cs = {0};
+    find_checks(dst, src, &cs);
+    pthread_t th[16];
+    int nt = 0;
+    if (cs.n >= 32)  // (a few: not worth the threads)
+        for (; nt < 16 && pthread_create(&th[nt], NULL, check_thread, &cs) == 0; nt++) {}
+    check_thread(&cs);  // (this thread too, and alone when no thread could start)
+    for (int i = 0; i < nt; i++) pthread_join(th[i], NULL);
+    free(cs.c);
+}
+
+bool romfs_merge_arc(File *d, const File *f) {
+    char merged[1200];
+    struct stat st;
+    if (!arc_merge(d->orig ? d->orig : d->path, d->path, f->path, merged, sizeof merged) || stat(merged, &st)) return false;
+    char *path = strdup(merged);
+    if (!path) return false;
+    if (!d->orig && !(d->orig = strdup(d->path))) { free(path); return false; }
+    free(d->path);
+    d->path = path;
+    d->size = (uint64_t)st.st_size;
+    ++g_arcs_merged;
+    return true;
+}
+
+// overlay `src` onto `dst`: its files replace or join dst's, its folders merge. Names match in any case (a mod's
+// nativenx/ is the game's nativeNX/: Windows doesn't tell them apart either); the game's own spelling stays.
+static int merge(Dir *dst, Dir *src) {
+    int changed = 0;
+    for (int i = 0; i < src->nfiles; i++) {
+        File *f = src->files[i];
+        if (!f->partial) atomic_fetch_add(&g_mods_done, 1);
+        int k = 0;
+        while (k < dst->nfiles && strcasecmp(dst->files[k]->name, f->name)) k++;
+        if (k < dst->nfiles) {
+            File *d = dst->files[k];
+            // (two mods' archives: both's changes. One with only some of the game's entries: those over the rest)
+            bool arc = romfs_is_arc(f->name);
+            if (arc && !d->orig) g_arcs_compared++;
+            if (arc && (d->orig || (f->partial ? f->partial == 1 : arc_partial(d->path, f->path))) &&
+                romfs_merge_arc(d, f)) {
+                changed++;
+                continue;
+            }
+            if (!d->orig) d->orig = strdup(d->path);
+            free(d->path);
+            d->path = strdup(f->path);
+            d->size = f->size;
+        } else {
+            File *n = calloc(1, sizeof *n);
+            n->name = strdup(f->name), n->path = strdup(f->path), n->size = f->size;
+            n->arc_key = f->arc_key;
+            add_file(dst, n);
+        }
+        changed++;
+    }
+    for (int i = 0; i < src->ndirs; i++) {
+        Dir *s = src->dirs[i];
+        int k = 0;
+        while (k < dst->ndirs && strcasecmp(dst->dirs[k]->name, s->name)) k++;
+        if (k == dst->ndirs) {
+            Dir *n = calloc(1, sizeof *n);
+            n->name = strdup(s->name);
+            add_dir(dst, n);
+        }
+        changed += merge(dst->dirs[k], s);
+    }
+    return changed;
+}
+
+static void sort_tree(Dir *d) {
+    if (d->ndirs) qsort(d->dirs, d->ndirs, sizeof *d->dirs, by_name_dir);
+    if (d->nfiles) qsort(d->files, d->nfiles, sizeof *d->files, by_name_file);
+    for (int i = 0; i < d->ndirs; i++) sort_tree(d->dirs[i]);
+}
+
+typedef struct { Dir **dirs; File **files; int nd, nf, cd, cf; } Lists;
+static void flatten(Dir *d, Lists *l) {
+    for (int i = 0; i < d->nfiles; i++) {
+        if (l->nf == l->cf) l->files = realloc(l->files, sizeof *l->files * (l->cf = l->cf ? l->cf * 2 : 256));
+        l->files[l->nf++] = d->files[i];
+    }
+    for (int i = 0; i < d->ndirs; i++) {
+        if (l->nd == l->cd) l->dirs = realloc(l->dirs, sizeof *l->dirs * (l->cd = l->cd ? l->cd * 2 : 64));
+        l->dirs[l->nd++] = d->dirs[i];
+    }
+    for (int i = 0; i < d->ndirs; i++) flatten(d->dirs[i], l);
+}
+
+static uint32_t name_hash(uint32_t parent, const char *name) {
+    uint32_t h = parent ^ 123456789u;
+    for (const unsigned char *p = (const unsigned char *)name; *p; p++) h = ((h >> 5) | (h << 27)) ^ *p;
+    return h;
+}
+static uint32_t bucket_count(uint32_t n) {
+    if (n < 3) return 3;
+    if (n < 19) return n | 1;
+    uint32_t c = n;
+    while (c % 2 == 0 || c % 3 == 0 || c % 5 == 0 || c % 7 == 0 || c % 11 == 0 || c % 13 == 0 || c % 17 == 0) c++;
+    return c;
+}
+static uint32_t align4(uint32_t x) { return (x + 3) & ~3u; }
+static uint64_t align16(uint64_t x) { return (x + 15) & ~15ull; }
+static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static void put64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
+
+// ------------------------------------------------------------------ the image
+// One image: the game's (romfs_*), or a DLC's (romfs_image_*: services/dlc.c)
+struct RomfsImage {
+    uint8_t hdr[DATA_START];
+    uint8_t *tables;          // dir hash, dir meta, file hash, file meta (contiguous)
+    uint64_t tables_off, tables_size, size;
+    File **files;             // by data offset
+    int nfiles;
+};
+static RomfsImage g_main;
+
+static char *rel_path(File *f) {
+    char *parts[40];
+    int n = 0;
+    for (Dir *d = f->parent; d && d->parent && n < 40; d = d->parent) parts[n++] = d->name;
+    size_t len = strlen(f->name) + 1;
+    for (int i = 0; i < n; i++) len += strlen(parts[i]) + 1;
+    char *s = malloc(len);
+    s[0] = 0;
+    for (int i = n - 1; i >= 0; i--) { strcat(s, parts[i]); strcat(s, "/"); }
+    strcat(s, f->name);
+    return s;
+}
+
+static bool build(RomfsImage *im, const char *base_dir, const char *const *overlays, int noverlays, bool game) {
+    uint64_t started = plat_now_ns();
+    Dir *root = NULL;
+    if (game && prepared_root) {
+        if (!strcmp(base_dir, prepared_path)) root = prepared_root;
+        else free_tree(prepared_root);
+        prepared_root = NULL;
+        free(prepared_path);
+        prepared_path = NULL;
+    }
+    if (!root) root = scan(base_dir, "", 0, game);
+    if (!root) { LOG("[romfs] cannot read %s\n", base_dir); return false; }
+    // The game looks its files up by their exact names, and some dump tools (yuzu's) spell the top folder NativeNX:
+    // the image calls it nativeNX whatever its spelling on disk (issue #147; main.c's game_files_problem catches
+    // wrong capitals further in)
+    for (int i = 0; i < root->ndirs; i++)
+        if (!strcasecmp(root->dirs[i]->name, "nativeNX") && strcmp(root->dirs[i]->name, "nativeNX")) {
+            LOG("[romfs] the game files' %s folder is used as nativeNX\n", root->dirs[i]->name);
+            free(root->dirs[i]->name);
+            root->dirs[i]->name = strdup("nativeNX");
+        }
+    // The mods' folders all read first (the indicator's total), then layered in order
+    uint64_t t0 = plat_now_ns();
+    if (noverlays > 64) noverlays = 64;
+    Dir *ov[64];
+    int found[64];
+    uint64_t read_ns[64];
+    if (noverlays) atomic_store(&g_mods_done, 0), atomic_store(&g_mods_phase, MODS_READING);
+    for (int i = 0; i < noverlays; i++) {
+        LOG("[romfs] mod %s: reading its files\n", overlays[i]);
+        int before = atomic_load(&g_mods_done);
+        uint64_t t = plat_now_ns();
+        ov[i] = scan(overlays[i], "", 0, false);
+        found[i] = atomic_load(&g_mods_done) - before, read_ns[i] = plat_now_ns() - t;
+    }
+    if (noverlays) {
+        arc_check_begin();
+        atomic_store(&g_mods_total, atomic_load(&g_mods_done));
+        atomic_store(&g_mods_done, 0);
+        atomic_store(&g_mods_phase, MODS_APPLYING);
+    }
+    for (int i = 0; i < noverlays; i++) {
+        if (!ov[i]) continue;
+        LOG("[romfs] mod %s: %d files found in %.1f s, applying them\n", overlays[i], found[i], read_ns[i] / 1e9);
+        g_arcs_compared = g_arcs_merged = 0;
+        uint64_t t = plat_now_ns();
+        Dir *partial = romfs_partial_take(ov[i]);
+        check_ahead(root, ov[i]);  // (after the mods before it: those it layers over)
+        int n = merge(root, ov[i]);
+        LOG("[romfs] mod %s: %d files in %.1f s (%d archive(s) checked against the game's, %d merged)\n", overlays[i],
+            n, (plat_now_ns() - t) / 1e9, g_arcs_compared, g_arcs_merged);
+        if (partial) {
+            romfs_partial_apply(root, partial, overlays[i]);
+            atomic_fetch_add(&g_mods_done, tree_files(partial));
+            free_tree(partial);
+        }
+    }
+    if (noverlays) arc_check_finish();
+    atomic_store(&g_mods_phase, MODS_IDLE);
+    uint64_t mods_ns = plat_now_ns() - t0;
+    sort_tree(root);
+    Lists l = {0};
+    l.dirs = malloc(sizeof *l.dirs * (l.cd = 64));
+    l.dirs[l.nd++] = root;
+    flatten(root, &l);
+
+    uint32_t dsize = 0, fsize = 0;
+    for (int i = 0; i < l.nd; i++) l.dirs[i]->off = dsize, dsize += 0x18 + align4((uint32_t)strlen(l.dirs[i]->name));
+    for (int i = 0; i < l.nf; i++) l.files[i]->off = fsize, fsize += 0x20 + align4((uint32_t)strlen(l.files[i]->name));
+    uint64_t data = 0;
+    for (int i = 0; i < l.nf; i++) {
+        data = align16(data);
+        l.files[i]->data_off = data;
+        l.files[i]->rpath = rel_path(l.files[i]);
+        data += l.files[i]->size;
+    }
+    uint32_t nbd = bucket_count((uint32_t)l.nd), nbf = bucket_count((uint32_t)l.nf);
+    uint64_t dhash_off = (DATA_START + data + 3) & ~3ull;
+    uint64_t dmeta_off = dhash_off + 4ull * nbd, fhash_off = dmeta_off + dsize, fmeta_off = fhash_off + 4ull * nbf;
+    im->tables_off = dhash_off;
+    im->tables_size = fmeta_off + fsize - dhash_off;
+    im->tables = calloc(1, im->tables_size);
+    uint32_t *dbuckets = (uint32_t *)im->tables, *fbuckets = (uint32_t *)(im->tables + (fhash_off - dhash_off));
+    uint8_t *dtab = im->tables + (dmeta_off - dhash_off), *ftab = im->tables + (fmeta_off - dhash_off);
+    for (uint32_t i = 0; i < nbd; i++) dbuckets[i] = EMPTY;
+    for (uint32_t i = 0; i < nbf; i++) fbuckets[i] = EMPTY;
+    for (int i = 0; i < l.nd; i++) {
+        Dir *d = l.dirs[i];
+        uint8_t *e = dtab + d->off;
+        uint32_t parent = d->parent ? d->parent->off : 0, nl = (uint32_t)strlen(d->name);
+        // flatten keeps each parent's children together: the next sibling needs no directory-wide search.
+        uint32_t sib = i + 1 < l.nd && l.dirs[i + 1]->parent == d->parent ? l.dirs[i + 1]->off : EMPTY;
+        uint32_t h = name_hash(parent, d->name) % nbd;
+        put32(e, parent);
+        put32(e + 4, sib);
+        put32(e + 8, d->ndirs ? d->dirs[0]->off : EMPTY);
+        put32(e + 12, d->nfiles ? d->files[0]->off : EMPTY);
+        put32(e + 16, dbuckets[h]);
+        put32(e + 20, nl);
+        memcpy(e + 0x18, d->name, nl);
+        dbuckets[h] = d->off;
+    }
+    for (int i = 0; i < l.nf; i++) {
+        File *f = l.files[i];
+        uint8_t *e = ftab + f->off;
+        uint32_t nl = (uint32_t)strlen(f->name);
+        uint32_t sib = i + 1 < l.nf && l.files[i + 1]->parent == f->parent ? l.files[i + 1]->off : EMPTY;
+        uint32_t h = name_hash(f->parent->off, f->name) % nbf;
+        put32(e, f->parent->off);
+        put32(e + 4, sib);
+        put64(e + 8, f->data_off);
+        put64(e + 16, f->size);
+        put32(e + 24, fbuckets[h]);
+        put32(e + 28, nl);
+        memcpy(e + 0x20, f->name, nl);
+        fbuckets[h] = f->off;
+    }
+    uint64_t hv[10] = {0x50, dhash_off, 4ull * nbd, dmeta_off, dsize, fhash_off, 4ull * nbf, fmeta_off, fsize, DATA_START};
+    memcpy(im->hdr, hv, sizeof hv);
+    im->size = fmeta_off + fsize;
+    im->files = l.files;  // (flatten order is data order)
+    im->nfiles = l.nf;
+    free(l.dirs);
+    LOG("[romfs] %d files, %d folders, image %.1f GB\n", l.nf, l.nd, im->size / 1e9);
+    LOG("[boot] romfs image ready in %.3f s (mods %.3f s)\n", (plat_now_ns() - started) / 1e9, mods_ns / 1e9);
+    // (version 1.4.0's is 12.3 GB. A copy cut short, with every file there but some of them empty, starts and then fails in
+    // ways that look like the port's: seen as a black picture and a call to nothing)
+    if (im->size < 12000000000ull) LOG("[romfs] WARNING: smaller than the game's 12.3 GB: some files are probably incomplete\n");
+    return true;
+}
+
+bool romfs_open(const char *base_dir, const char *const *overlays, int noverlays) {
+    return build(&g_main, base_dir, overlays, noverlays, true);
+}
+
+RomfsImage *romfs_image_open(const char *dir) {
+    RomfsImage *im = calloc(1, sizeof *im);
+    if (!build(im, dir, NULL, 0, false)) { free(im); return NULL; }
+    return im;
+}
+
+uint64_t romfs_size(void) { return g_main.size; }
+uint64_t romfs_image_size(const RomfsImage *im) { return im->size; }
+
+// ---- host file descriptors (a small cache: the image has tens of thousands of files)
+#define FDC 64
+static struct { File *f; int fd; uint64_t used; } fdc[FDC];
+static uint64_t fdc_clock;
+static pthread_mutex_t fdc_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int64_t read_file(File *f, uint8_t *dst, uint64_t off, uint64_t n) {
+    pthread_mutex_lock(&fdc_lock);
+    int slot = -1, oldest = 0;
+    for (int i = 0; i < FDC; i++) {
+        if (fdc[i].f == f) { slot = i; break; }
+        if (fdc[i].used < fdc[oldest].used) oldest = i;
+    }
+    if (slot < 0) {
+        slot = oldest;
+        if (fdc[slot].f) close(fdc[slot].fd);
+        fdc[slot].f = f;
+        fdc[slot].fd = open(f->path, O_RDONLY | O_BINARY);
+        if (fdc[slot].fd < 0) LOG("[romfs] cannot open %s\n", f->path);
+    }
+    fdc[slot].used = ++fdc_clock;
+    int fd = fdc[slot].fd;
+    pthread_mutex_unlock(&fdc_lock);  // (pread doesn't move the file position: safe while others use it)
+    if (fd < 0) return -1;
+    return plat_pread(fd, dst, n, (off_t)off);  // (dst: an IPC buffer in guest memory, platform.h)
+}
+
+static int file_at(const RomfsImage *im, uint64_t rel) {  // index of the file whose padded data range holds rel, or -1
+    int lo = 0, hi = im->nfiles - 1, best = -1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (im->files[mid]->data_off <= rel) { best = mid; lo = mid + 1; }
+        else hi = mid - 1;
+    }
+    return best;
+}
+
+const char *romfs_file_at(uint64_t off) {
+    if (off < DATA_START) return NULL;
+    int i = file_at(&g_main, off - DATA_START);
+    return i >= 0 && off - DATA_START < g_main.files[i]->data_off + g_main.files[i]->size ? g_main.files[i]->rpath : NULL;
+}
+
+const char *romfs_host_path(const char *rpath) {
+    while (*rpath == '/') rpath++;
+    for (int i = 0; i < g_main.nfiles; i++)  // (rare: movies)
+        if (!strcasecmp(g_main.files[i]->rpath, rpath)) return g_main.files[i]->path;
+    return NULL;
+}
+
+uint64_t romfs_image_read(const RomfsImage *im, uint8_t *dst, uint64_t off, uint64_t size) {
+    if (off >= im->size) return 0;
+    if (off + size > im->size) size = im->size - off;
+    uint64_t done = 0;
+    while (done < size) {
+        uint64_t o = off + done, n = size - done;
+        if (o < DATA_START) {  // header
+            if (n > DATA_START - o) n = DATA_START - o;
+            memcpy(dst + done, im->hdr + o, n);
+        } else if (o >= im->tables_off) {  // tables
+            memcpy(dst + done, im->tables + (o - im->tables_off), n);
+        } else {  // file data (and the padding between files)
+            if (o + n > im->tables_off) n = im->tables_off - o;
+            uint64_t rel = o - DATA_START;
+            int i = file_at(im, rel);
+            File *f = i >= 0 ? im->files[i] : NULL;
+            if (f && rel < f->data_off + f->size) {
+                uint64_t in = rel - f->data_off, avail = f->size - in;
+                if (n > avail) n = avail;
+                int64_t r = read_file(f, dst + done, in, n);
+                if (r < 0) r = 0;
+                if ((uint64_t)r < n) memset(dst + done + r, 0, n - r);
+            } else {  // padding up to the next file
+                uint64_t next = i + 1 < im->nfiles ? im->files[i + 1]->data_off : im->tables_off - DATA_START;
+                if (n > next - rel) n = next - rel;
+                memset(dst + done, 0, n);
+            }
+        }
+        done += n;
+    }
+    return done;
+}
+
+uint64_t romfs_read(uint8_t *dst, uint64_t off, uint64_t size) { return romfs_image_read(&g_main, dst, off, size); }

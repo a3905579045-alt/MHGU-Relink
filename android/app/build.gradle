@@ -1,0 +1,84 @@
+plugins {
+    id 'com.android.application'
+}
+
+// Las .so vienen ya compiladas de ../native/build_native.sh (jniLibs): Gradle solo empaqueta.
+// (la clave de firma: ../keystore.properties, fuera de git; sin ese archivo no se puede firmar)
+def signing = new Properties()
+def signingFile = rootProject.file('keystore.properties')
+if (signingFile.exists()) signingFile.withInputStream { signing.load(it) }
+
+// Only an explicit local build may package the player's own library, outside the source tree.
+if (project.hasProperty('localGameCode')) {
+    def dir = file(project.property('localGameCode'))
+    def abi = new File(dir, 'arm64-v8a')
+    def id = new File(dir, 'libmhgugame.id')
+    if (project.hasProperty('emu') || !new File(abi, 'libmhgugame.so').isFile() || !id.isFile() ||
+            id.text.trim() != file('src/main/assets/gamelib_id.txt').text.trim()) {
+        throw new GradleException('Expected matching arm64-v8a/libmhgugame.so and libmhgugame.id')
+    }
+    android.sourceSets.main.jniLibs.srcDir(dir)
+}
+
+android {
+    namespace = "com.mhgu.relink"
+    compileSdk 35
+    ndkVersion "27.0.12077973"
+    defaultConfig {
+        applicationId "com.mhgu.relink"
+        minSdk 28
+        targetSdk 35
+        versionCode 222
+        versionName "0.4.2"
+        ndk {
+            abiFilters 'arm64-v8a'
+            if (project.hasProperty('emu')) abiFilters 'x86_64'  // (dev_emu.sh: el emulador de la PC)
+        }
+    }
+    signingConfigs {
+        // The project's own key (android/mhgu.keystore, out of git). `storeFile` in keystore.properties points at
+        // a copy kept outside the repository (~/.config/mhgu-signing), so the key survives clean checkouts and
+        // every build is signed with the same certificate (Android refuses to update an app signed with another).
+        local {
+            storeFile file(signing['storeFile'] ?: '../mhgu.keystore')
+            storePassword signing['storePassword']
+            keyAlias signing['keyAlias']
+            keyPassword signing['keyPassword']
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            if (signingFile.exists()) signingConfig signingConfigs.local
+        }
+        debug {
+            if (signingFile.exists()) signingConfig signingConfigs.local
+        }
+    }
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging = true
+            if (!project.hasProperty('localGameCode')) excludes += ['**/libmhgugame.so']
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+        encoding 'UTF-8'  // (CloudActivity/WebDavClient have Chinese and Spanish literals)
+    }
+    lint {
+        abortOnError = false
+        checkReleaseBuilds = false
+    }
+}
+
+dependencies {
+    implementation 'com.github.junrar:junrar:8.1.2'
+    runtimeOnly 'org.slf4j:slf4j-nop:2.0.17'
+    // MHGU CLOUD (CloudActivity + io.github.mhsave): OkHttp 4.12 and the Kotlin runtime it needs.
+    // The jars are checked in under app/libs, like the reference app, so the build does not fetch them.
+    implementation files('libs/okhttp-4.12.0.jar', 'libs/okio-jvm-3.6.0.jar',
+            'libs/kotlin-stdlib-1.9.10.jar', 'libs/kotlin-stdlib-jdk7-1.9.10.jar',
+            'libs/kotlin-stdlib-jdk8-1.9.10.jar', 'libs/annotations-13.0.jar')
+    testImplementation 'junit:junit:4.13.2'
+}
